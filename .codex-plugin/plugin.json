@@ -1,0 +1,6 @@
+{
+  "name": "contexts",
+  "version": "0.2.1",
+  "description": "Record selected local agent events and load the selected work context.",
+  "hooks": "./hooks/codex.json"
+}

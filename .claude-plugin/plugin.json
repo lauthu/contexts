@@ -1,0 +1,5 @@
+{
+  "name": "contexts",
+  "version": "0.1.0",
+  "description": "Record selected local agent events and load the selected work context."
+}

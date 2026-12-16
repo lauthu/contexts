@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contexts"
+version = "0.1.1"
+description = "Archive, explore and resume local coding agent sessions."
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+ctx = "contexts.cli:main"
+
+[tool.setuptools]
+packages = ["contexts"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+contexts = [
+    "web_assets/index.html",
+    "web_assets/app.js",
+    "web_assets/library.js",
+    "web_assets/style.css",
+]
