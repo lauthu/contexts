@@ -18,7 +18,7 @@ def check(tmp):
     source = tmp / "source"
     runtime = {p.relative_to(REPO) for p in (REPO / "contexts").glob("*.py")}
     runtime.update(Path("contexts/web_assets") / name
-                   for name in ("index.html", "style.css", "app.js", "library.js"))
+                   for name in ("index.html", "style.css", "app.js", "library.js", "worklog.js"))
     for path in runtime | {Path("pyproject.toml"), Path("README.md")}:
         (source / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / path, source / path)
@@ -49,7 +49,9 @@ def check(tmp):
     run(tools / "python", "-I", "-m", "pip", "install", "--no-deps", wheel)
     assert "viewer" in run(tools / "ctx", "--help", capture=True)
     run(tools / "python", "-I", "-c", "from contexts.session_web import read_assets; "
-        "assets = read_assets(); assert len(assets) == 4 and all(v[1] for v in assets.values())")
+        "assets = read_assets(); "
+        "assert set(assets) == {'/', '/style.css', '/app.js', '/library.js', '/worklog.js'}; "
+        "assert all(v[1] for v in assets.values())")
     ctx = [tools / "ctx", "--root", tmp / "archive"]
     created = run(*ctx, "new", "package smoke test", capture=True)
     assert created.strip() and run(*ctx, "list", capture=True) == created

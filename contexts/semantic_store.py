@@ -3,6 +3,7 @@
 from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -19,10 +20,10 @@ _MAX_BYTES = 2 * 1024 * 1024
 _INVALID = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
 
 
-def _filename(sid):
+def _filename(sid, *, subagents=False):
     if not isinstance(sid, str) or not _UUID.fullmatch(sid):
         raise ValueError("invalid semantic review session")
-    return sid + ".json"
+    return sid + (".subagents.json" if subagents else ".json")
 
 
 @contextmanager
@@ -50,11 +51,11 @@ def _check_file(info):
         raise ValueError("review must be a regular file with a single link")
 
 
-def review_stamp(root, sid):
+def review_stamp(root, sid, *, subagents=False):
     """Notice newly generated or removed artifacts without invalidating pinned views."""
     try:
         with _directory(root) as folder:
-            info = os.stat(_filename(sid), dir_fd=folder, follow_symlinks=False)
+            info = os.stat(_filename(sid, subagents=subagents), dir_fd=folder, follow_symlinks=False)
             _check_file(info)
             return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     except _INVALID:
@@ -65,15 +66,31 @@ def _selection(sid):
     return dict(context="codex-" + sid, session=sid, source="native", edition="latest")
 
 
-def _read(root, sid):
-    with _directory(root) as folder:
-        fd = os.open(_filename(sid), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-        with os.fdopen(fd, "rb") as stream:
-            _check_file(os.fstat(fd))
-            raw = stream.read(_MAX_BYTES + 1)
+def _read_json(folder, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, "rb") as stream:
+        _check_file(os.fstat(fd))
+        raw = stream.read(_MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES:
         raise ValueError("review too large")
-    doc = json.loads(raw)
+    return json.loads(raw)
+
+
+def _write_json(folder, name, doc):
+    data = _encode(doc) + b"\n"
+    if len(data) > _MAX_BYTES:
+        raise ValueError("review too large")
+    try:
+        _check_file(os.stat(name, dir_fd=folder, follow_symlinks=False))
+    except FileNotFoundError:
+        pass
+    _replace(folder, name, data.decode("utf-8"))
+    os.fsync(folder)
+
+
+def _read(root, sid):
+    with _directory(root) as folder:
+        doc = _read_json(folder, _filename(sid))
     if (not isinstance(doc, dict) or doc["version"] != 1 or doc["selection"] != _selection(sid)
             or doc["generator"] != "Codex" or not isinstance(doc["generatedAt"], str)):
         raise ValueError("invalid review metadata")
@@ -170,16 +187,9 @@ def save_review(records_root, model, index, review):
     body, digest = _validated(model, index, review)
     doc = dict(body, version=1, selection=model["selection"], fingerprint=digest,
                generator="Codex", generatedAt=_iso(datetime.now(timezone.utc)), eventCount=model["eventCount"])
-    data = _encode(doc) + b"\n"
-    if len(data) > _MAX_BYTES:
-        raise ValueError("review too large")
     with _directory(records_root, create=True) as folder:
-        try:
-            _check_file(os.stat(name, dir_fd=folder, follow_symlinks=False))
-        except FileNotFoundError:
-            pass
-        _replace(folder, name, data.decode("utf-8"))
-        os.fsync(folder)
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        _write_json(folder, name, doc)
     return Path(records_root) / ".semantic" / name
 
 

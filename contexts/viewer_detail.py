@@ -23,9 +23,19 @@ _ITEMS = {**_ITEM_FIELDS, "rolloutToolCall": ("name", "arguments", "output"),
           "commandExecution": _ITEM_FIELDS["commandExecution"] + ("stdout", "stderr")}
 _PRIVATE = {"analysis", "summary", "system", "developer", "reasoning", "thinking", "private"}
 _TOKEN = re.compile(r"[A-Za-z0-9_./:-]{1,80}\Z")
+_MESSAGE_LIMIT = 1000
 _STATUS = {"completed": "Completed", "interrupted": "Interrupted", "aborted": "Aborted", "failed": "Failed",
            "stop_observed": "Stop callback received", "end_observed": "End callback received",
            "unknown": "Unknown outcome", "cancelled": "Canceled"}
+_COMMANDS = frozenset("""
+    awk cat clang clang++ cmake cp cut diff du fd find gcc g++ git grep head jq less ls make mkdir
+    mv ninja node npm nvcc nvidia-smi perl pip pip3 ps pwd pytest python python3 rg rm rsync sbatch
+    scp sed shasum sort squeue srun ssh stat tail tar tee touch tr uniq uv wc which xargs
+""".split())
+# Recognize separators only outside quoted text. Stop at heredocs, comments,
+# substitutions and unsupported syntax rather than interpreting them as commands.
+_SHELL_BOUNDARY = re.compile(
+    r"""(?P<quoted>'[^']*'|"(?:[^"\\]|\\.)*"|\\.)|(?P<stop><<|[#()`'"])|[;&|\n]+""")
 
 
 def _id(value):
@@ -154,11 +164,74 @@ def _command_name(command):
         return ""
 
 
+_FILE_TYPES = {"py": "Python", "md": "Markdown", "cu": "CUDA", "sh": "shell", "cpp": "C++",
+               "c": "C", "js": "JavaScript", "ts": "TypeScript", "rs": "Rust", "json": "JSON"}
+
+
+def _command_label(command, entry, *, include_target=False):
+    """Describe a completed command with known executable names only."""
+    if isinstance(command, list):
+        if not command or not isinstance(command[0], str):
+            return "Command"
+        name = os.path.basename(command[0])
+        if name not in ("bash", "sh", "zsh") or len(command) < 3 or command[1] not in ("-lc", "-c"):
+            return name if name in _COMMANDS else "Command"
+        command = command[2]
+    if not isinstance(command, str):
+        return "Command"
+    script = command[:8192]
+    if re.match(r"\s*(?:/\S*/)?(?:bash|sh|zsh)\s+-l?c\s+", script):
+        try:
+            script = shlex.split(script)[2]
+        except (ValueError, IndexError):
+            return "Command"
+    names = []
+    start = 0
+    for boundary in _SHELL_BOUNDARY.finditer(script + "\n"):
+        if boundary.lastgroup == "quoted":
+            continue
+        fragment = script[start:boundary.start()].lstrip()
+        if boundary[0] == "<<":
+            # Label literal here-document redirection without publishing a
+            # filename, parsing its body or inferring that the write succeeded.
+            write = re.fullmatch(r"cat\s*(>>?)\s*([\w./-]+\.([a-z]+))\s*", fragment)
+            if write and write[3] in _FILE_TYPES:
+                action = "Append to " if write[1] == ">>" else "Write "
+                entry["fileAction"] = action + _FILE_TYPES[write[3]] + " file"
+                filename = os.path.basename(write[2])
+                if include_target and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", filename):
+                    entry["target"] = _clean(filename)
+        word = re.match(r"[^\s<>]+", fragment)
+        if word and "=" not in word[0]:
+            name = os.path.basename(word[0])
+            if name in _COMMANDS and name not in names:
+                names.append(name)
+        if boundary.lastgroup == "stop" or len(names) == 4:
+            break
+        start = boundary.end()
+    return " · ".join(names) or "Command"
+
+
+def write_target(record):
+    """Reveal only a literal basename on a separate, verified evidence read."""
+    item = _item(record)
+    result = {}
+    if (record["kind"] == "item.completed" and _projection(record) == "tool"
+            and item.get("type") == "commandExecution" and not is_history_access(item.get("command"))):
+        command = _public_value(safe_tool(item.get("command"), Counter()))
+        _command_label(command, result, include_target=True)
+    return result.get("target")
+
+
 def event_excerpt(record):
     """Return the public row label and a compact preview for one selected event."""
     category = _projection(record)
     if category is None:
         raise ValueError("event has no public projection")
+    return _event_details(record, category)[:2]
+
+
+def _event_details(record, category):
     kind = record["kind"]
     item = _item(record)
     if kind in _STAGE:
@@ -167,7 +240,7 @@ def event_excerpt(record):
         if name == "agentMessage" and item.get("phase") == "final_answer":
             label = "Assistant reply"
         if category in ("tool", "lifecycle"):
-            return label, _tool_name(item) or _command_name(item.get("command"))
+            return label, _tool_name(item) or _command_name(item.get("command")), ""
     elif kind == "user.message":
         label = _prompt_label(record)
     elif kind == "note":
@@ -175,10 +248,12 @@ def event_excerpt(record):
     else:
         label = _EVENTS[kind]
     if category in ("user", "assistant") or kind == "note":
-        return label, _excerpt(_clean(_message(record)), 88)
+        text = _visible_text(_message(record))
+        return label, _excerpt(text, 88), text
     if kind == "command.delta":
-        return label, ""
-    return label, _STATUS.get(_data(record).get("status"), "")
+        return label, "", ""
+    status = _data(record).get("status")
+    return label, _STATUS.get(status, "") if isinstance(status, str) else "", ""
 
 
 def public_evidence_text(record):
@@ -210,19 +285,22 @@ def public_evidence_text(record):
     return redact_text("\n\n".join(pieces))
 
 
-def _review_text(value):
-    """Keep visible prose and line breaks for extraction, without embedded host material."""
+def _visible_text(value):
+    """Filter before clipping, keeping original line breaks and fragment spacing."""
     if not isinstance(value, str) or is_injected(value):
         return ""
-    value = value.strip()
-    if value.casefold().startswith(("this is an app-generated request", "prior conversation supplied as")):
+    if value.lstrip()[:64].casefold().startswith(("this is an app-generated request", "prior conversation supplied as")):
         return ""
     value = value.split("<oai-mem-citation>", 1)[0]
     value = _clean(value)
     for omitted in ("[embedded history or private content omitted]", "[binary data omitted]",
                     "[audience-restricted tool content omitted]"):
         value = value.replace(omitted, "")
-    return value[:3000].strip()
+    return value
+
+
+def _review_text(value):
+    return _visible_text(value).strip()[:3000].strip()
 
 
 def _delegation(item):
@@ -246,10 +324,10 @@ def _delegation(item):
         return None
     if is_history_access(message):
         return None
-    return (task if isinstance(task, str) and _TOKEN.fullmatch(task) else ""), _review_text(message)
+    return (_clean(task) if isinstance(task, str) and _TOKEN.fullmatch(task) else ""), _review_text(message)
 
 
-def _observation(record, sid, category, at, preview):
+def _observation(record, sid, category, at, preview, *, visible=None):
     """Pass only typed, evidence-addressable content to the automatic review."""
     kind, item, payload = record["kind"], _item(record), _data(record)
     status = item.get("status") or payload.get("status")
@@ -260,7 +338,9 @@ def _observation(record, sid, category, at, preview):
               "phase": phase, "status": status, "text": ""}
     if category in ("user", "assistant") or kind == "note":
         message = _message(record)
-        result["text"] = _review_text(message)
+        if visible is None:
+            visible = _visible_text(message)
+        result["text"] = visible.strip()[:3000].strip()
         if category == "user" and payload.get("origin") == "submitted_prompt_unverified":
             result["origin"] = "submitted_prompt_unverified"
         if kind == "assistant.delta" and isinstance(payload.get("item_id"), str):
@@ -280,12 +360,159 @@ def _observation(record, sid, category, at, preview):
     return result
 
 
-def _recorded_lane(records_root, context_id, logical_sid, physical_sid, parent, title, observations):
+class _Timeline:
+    """Correlate visible records within one thread without publishing tool IDs."""
+
+    def __init__(self, sid, agents):
+        self.sid = sid
+        self.agents = agents
+        self.streams = defaultdict(list)
+        self.starts = {}
+        self.peers = {}
+        self.targets = {}
+        self.unsent = {}
+        self.previous_reply = None
+
+    def observe(self, item, entry):
+        kind = item.get("type")
+        if kind == "commandExecution" and entry["type"] == "item.completed":
+            entry.update(command=True, commandLabel=_command_label(item.get("command"), entry))
+            if type(item.get("exitCode")) is int:
+                entry["exitCode"] = item["exitCode"]
+            return
+        if kind not in ("subAgentActivity", "rolloutToolCall"):
+            return
+        call = item.get("id")
+        valid_id = isinstance(call, str) and bool(call.strip())
+        if kind == "rolloutToolCall" and entry["type"] == "item.completed" and valid_id:
+            if item.get("output") == "aborted before dispatch":
+                self.unsent[call] = entry["seq"]
+            return
+        if kind == "subAgentActivity" and valid_id:
+            peer = item.get("agentThreadId")
+            if not isinstance(peer, str) or not peer:
+                return
+            # Repeated activity for the same recipient is common. A second
+            # distinct recipient leaves the peer uncertain for this call.
+            valid = peer != self.sid and peer in self.agents and self.peers.get(call, peer) == peer
+            self.peers[call] = peer if valid else None
+        elif kind == "rolloutToolCall" and entry["type"] == "item.started":
+            name = item.get("name")
+            if not isinstance(name, str) or not _TOKEN.fullmatch(name):
+                return
+            tool = name.rsplit(".", 1)[-1]
+            if tool == "send_message":
+                entry["transfer"] = "send"
+                if valid_id:
+                    self.targets[call] = _intended_target(item.get("arguments"))
+            elif tool not in ("spawn_agent", "followup_task", "spawnAgent"):
+                return
+            if valid_id:
+                self.starts[call] = entry if call not in self.starts else None
+
+    def finish(self):
+        _check_streams(self.streams)
+        for call, entry in self.starts.items():
+            peer = self.peers.get(call)
+            if entry and call in self.unsent and call not in self.peers:
+                # The result, not an absent interaction, establishes a canceled
+                # dispatch. A target on the call is not evidence of delivery.
+                entry["unsentSeq"] = self.unsent[call]
+                target = self.targets.get(call)
+                if target:
+                    matches = [sid for sid, (name, parent) in self.agents.items()
+                               if sid == target or (parent == self.sid and name == target)]
+                    if len(matches) == 1 and matches[0] != self.sid:
+                        entry["intendedPeerId"] = matches[0]
+                continue
+            if entry and peer:
+                entry["peerId"] = peer
+                if not (entry.get("transfer") or entry.get("taskName") or entry.get("taskText")):
+                    entry["transfer"] = "assign"
+
+
+def _intended_target(args):
+    if isinstance(args, str) and len(args) <= 65536:
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if isinstance(args, dict) and not _hidden(args) and not is_history_access(args):
+        target = args.get("target")
+        if isinstance(target, str) and _TOKEN.fullmatch(target):
+            return target
+    return None
+
+
+def _timeline_event(record, sid, entry, timeline):
+    """Enrich a visible event while its source is already in memory for the review."""
+    category = entry["kind"]
+    if timeline is None:
+        # Semantic generation only needs the review and the original body-free index.
+        preview = _event_details(record, category)[1] if category in ("tool", "lifecycle") else ""
+        return _observation(record, sid, category, entry["at"], preview)
+    label, preview, message = _event_details(record, category)
+    observation = _observation(record, sid, category, entry["at"], preview, visible=message)
+    previous = timeline.previous_reply
+    timeline.previous_reply = None
+    entry.update(type=record["kind"], label=label)
+    if preview:
+        entry["preview"] = preview
+    if message:
+        entry["message"] = message[:_MESSAGE_LIMIT]
+        if len(message) > _MESSAGE_LIMIT:
+            entry["truncated"] = True
+    if observation["status"]:
+        entry["status"] = observation["status"]
+    if observation.get("delegation"):
+        if observation["taskName"]:
+            entry["taskName"] = observation["taskName"]
+        if observation["text"]:
+            entry["taskText"] = _excerpt(observation["text"], 220)
+    if category == "assistant":
+        if observation["phase"]:
+            entry["phase"] = observation["phase"]
+        delta = record["kind"] == "assistant.delta"
+        item_id = _data(record).get("item_id") if delta else _item(record).get("id")
+        if isinstance(item_id, str) and item_id:
+            # Group related fragments without exposing host-supplied IDs.
+            entry["itemId"] = sha256(item_id.encode()).hexdigest()[:16]
+            if record["kind"] == "item.completed" and message:
+                # The native client can publish two completions for one reply.
+                # Compare all visible text, including the part beyond the preview.
+                signature = (item_id, observation["phase"], message)
+                if previous and signature == previous[0]:
+                    entry["repeatOf"] = previous[1]
+                timeline.previous_reply = signature, entry["seq"]
+        if delta:
+            raw = _message(record)
+            timeline.streams[entry.get("itemId")].append((entry, raw if isinstance(raw, str) else ""))
+    timeline.observe(_item(record), entry)
+    return observation
+
+
+def _check_streams(streams):
+    # Credentials and private envelopes may only be recognizable when joined.
+    # In that case leave each fragment addressable without inline body text.
+    if not streams:
+        return
+    for fragments in streams.values():
+        if len(fragments) < 2:
+            continue
+        joined = "".join(text for _, text in fragments)
+        if _visible_text(joined) != joined:
+            for entry, _ in fragments:
+                for field in ("message", "preview", "truncated"):
+                    entry.pop(field, None)
+
+
+def _recorded_lane(records_root, context_id, logical_sid, physical_sid, parent, title, observations, agents):
     from .session_tree import _KINDS, _date, _iso
 
     sid = _id(logical_sid)
     native_headers = 0
     trace, index, minutes = [], JournalIndex(), defaultdict(Counter)
+    timeline = _Timeline(sid, agents) if agents is not None else None
     excluded = 0
     try:
         fd = open_detail_journal(records_root, context_id, physical_sid)
@@ -310,16 +537,15 @@ def _recorded_lane(records_root, context_id, logical_sid, physical_sid, parent, 
                     excluded += 1
                     continue
                 at = _date(record["ts"])
-                label, preview = event_excerpt(record)
-                entry = {"seq": seq, "at": _iso(at), "kind": category, "type": record["kind"], "label": label}
-                if preview:
-                    entry["preview"] = preview
+                entry = {"seq": seq, "at": _iso(at), "kind": category}
+                observations.append(_timeline_event(record, sid, entry, timeline))
                 trace.append(entry)
                 minutes[at.replace(second=0, microsecond=0)][category] += 1
                 index.add(seq, offset, len(line), sha256(line).digest())
-                observations.append(_observation(record, sid, category, entry["at"], preview))
                 if record["kind"] == "session.started" and str(record.get("source_id", "")).startswith("native-import:"):
                     native_headers += 1
+    if timeline:
+        timeline.finish()
     trace.sort(key=lambda e: (_date(e["at"]), e["seq"]))
     bins = [{"start": _iso(start), "end": _iso(start + timedelta(minutes=1)),
              "count": sum(counts.values()), "kinds": {k: counts[k] for k in _KINDS}}
@@ -331,7 +557,7 @@ def _recorded_lane(records_root, context_id, logical_sid, physical_sid, parent, 
     return agent, index, native_headers > 1
 
 
-def build_detail(records_root, context_id, logical_sid, physical_sid, source, *, title="", children=()):
+def build_detail(records_root, context_id, logical_sid, physical_sid, source, *, title="", children=(), timeline=True):
     """Freeze the selected journals, retaining distinct offsets for every participating thread."""
     from .session_tree import _date, _iso
 
@@ -339,8 +565,10 @@ def build_detail(records_root, context_id, logical_sid, physical_sid, source, *,
     agents, indexes, observations = [], {}, []
     uncertain = False
     recordings = [(context_id, logical_sid, physical_sid, None, title), *children]
+    agent_info = {r[1]: (r[4], r[3]) for r in recordings} if timeline else None
     for cid, sid, physical, parent, name in recordings:
-        agent, indexes[sid], copied = _recorded_lane(records_root, cid, sid, physical, parent, name, observations)
+        agent, indexes[sid], copied = _recorded_lane(records_root, cid, sid, physical, parent, name, observations,
+                                                     agent_info)
         agents.append(agent)
         uncertain = uncertain or copied
     starts = [a["first"] for a in agents if a["first"]]
@@ -354,22 +582,24 @@ def build_detail(records_root, context_id, logical_sid, physical_sid, source, *,
     return model, indexes
 
 
-def describe_tree(records_root, model, index, *, title="", curated=None):
-    """Restrict automatic reviews to the exact owned records backing the timeline."""
+def describe_tree(records_root, model, index, *, title="", curated=None, timeline=True):
+    """Populate timeline labels and reviews from the exact same owned records."""
     def observations():
+        agent_info = {a["id"]: (a["name"], a.get("parent")) for a in model["agents"]}
         for agent in model["agents"]:
             sid = agent["id"]
             entries = index[sid]
             if not entries:
                 continue
+            lane = _Timeline(sid, agent_info) if timeline else None
             with os.fdopen(open_detail_journal(records_root, "codex-" + sid, sid), "rb") as stream:
                 for event in agent["events"]:
                     # The digest binds the reread bytes to this already filtered
                     # event, including its category and normalized timestamp.
                     record = entries.read(stream.fileno(), event["seq"])
-                    category = event["kind"]
-                    preview = event_excerpt(record)[1] if category in ("tool", "lifecycle") else ""
-                    yield _observation(record, sid, category, event["at"], preview)
+                    yield _timeline_event(record, sid, event, lane)
+            if lane:
+                lane.finish()
 
     if curated is None:
         return automatic_story(model, observations(), title=_excerpt(_clean(title), 150))

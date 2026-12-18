@@ -14,11 +14,16 @@ from time import monotonic
 from urllib.parse import parse_qs, unquote
 from uuid import uuid4
 
+from . import task_store
+from .review_viewer import archive_digest, review_digest
+from .stage_store import bind_stages
+from .task_review import bind_task_events
 from .semantic_store import load_review, review_available, review_stamp
+from .subagent_store import load_reviews as load_worker_reviews, review_stamp as worker_review_stamp
 from .session_tree import _KINDS, _date, build_tree
 from .session_web import RequestError, _json, _story, evidence_data, http_handler, read_assets, run_server
 from .viewer_catalog import catalog
-from .viewer_detail import build_detail, describe_tree, event_excerpt, open_detail_journal
+from .viewer_detail import build_detail, describe_tree, open_detail_journal
 
 
 _SELECTION = ('context', 'session', 'source', 'edition')
@@ -30,6 +35,7 @@ class SessionView:
         self.created = monotonic()
         model['viewVersion'] = uuid4().hex
         self.version = model['viewVersion']
+        self.review_digest = review_digest(model['taskReview']) if model.get('taskReview') else None
         self.data = _json(model)
         timeline = sorted((_date(event['at']), agent['id'], event['seq'], event)
                           for agent in model['agents'] for event in agent['events'])
@@ -52,10 +58,10 @@ class SessionView:
             files[sid] = fd
         return self.index[sid].read(files[sid], seq)
 
-    def evidence(self, sid, seq):
+    def evidence(self, sid, seq, *, target_only=False):
         with ExitStack() as stack:
             record = self._read({}, stack, sid, seq)
-        return evidence_data(record, sid, seq)
+        return evidence_data(record, sid, seq, target_only=target_only)
 
     def events(self, params):
         agent, kind = params.get('agent'), params.get('kind')
@@ -83,13 +89,10 @@ class SessionView:
         items, files = [], {}
         with ExitStack() as stack:
             for sid, e in rows[offset:offset + limit]:
-                if 'label' in e:
-                    label, preview, event_type = e['label'], e.get('preview', ''), e['type']
-                else:
-                    record = self._read(files, stack, sid, e['seq'])
-                    label, preview = event_excerpt(record)
-                    event_type = record['kind']
-                items.append({**e, 'session': sid, 'type': event_type, 'label': label, 'preview': preview})
+                # Cached timeline text never substitutes for verifying a requested page.
+                self._read(files, stack, sid, e['seq'])
+                items.append(dict(session=sid, seq=e['seq'], at=e['at'], kind=e['kind'],
+                                  type=e['type'], label=e['label'], preview=e.get('preview', '')))
         return {'offset': offset, 'limit': limit, 'total': len(rows), 'items': items}
 
 
@@ -206,6 +209,9 @@ class LibraryViewer:
 
         # Serialize builders only when they target the same session and source.
         stamp = review_stamp(self.root, sid) if opening and source == 'native' else None
+        if opening and source == 'native' and edition == 'latest':
+            stamp = (stamp, worker_review_stamp(self.root, sid), task_store.review_stamp(self.root, sid),
+                     task_store.review_stamp(self.root, sid, stages=True))
         with self.cache:
             while True:
                 view = self._cached_view(key, params, opening, stamp)
@@ -231,7 +237,7 @@ class LibraryViewer:
                 self.loading.remove(key)
                 self.cache.notify_all()
 
-    def review_inputs(self, session_id):
+    def review_inputs(self, session_id, *, timeline=False):
         """Build a fresh native/latest projection without importing a previous review."""
         params = dict(context='codex-' + session_id, session=session_id, source='native', edition='latest')
         with self.library_lock:
@@ -240,10 +246,11 @@ class LibraryViewer:
             except RequestError as exc:
                 raise ValueError(str(exc)) from None
             use_tree = context['id'] in self.families
-        model, index, _ = self._projection(tuple(params[k] for k in _SELECTION), context, session, use_tree, [])
+        model, index, _ = self._projection(tuple(params[k] for k in _SELECTION), context, session, use_tree, [],
+                                           timeline=timeline)
         return model, index
 
-    def _projection(self, key, context, session, use_tree, children):
+    def _projection(self, key, context, session, use_tree, children, *, timeline=True):
         cid, sid, source, edition = key
         physical, title = session['recordings'][source], session['title']
         frozen = edition == 'snapshot'
@@ -251,12 +258,13 @@ class LibraryViewer:
             model, index = build_tree(self.root, self.home, sid, snapshot=self.snapshot if frozen else None)
             origins = {agent: ('codex-' + agent, agent) for agent in index}
             curated = _story(model, index, deepcopy(self.story)) if frozen and self.story else None
-            model['story'] = describe_tree(self.root, model, index, title=title, curated=curated)
+            model['story'] = describe_tree(self.root, model, index, title=title, curated=curated, timeline=timeline)
         else:
             if source == 'claude' and session.get('role') == 'main':
                 children = [(cid, s['id'], s['recordings']['claude'], sid, s['title'])
                             for s in context['sessions'] if s.get('parentSession') == sid and 'claude' in s['sources']]
-            model, index = build_detail(self.root, cid, sid, physical, source, title=title, children=children)
+            model, index = build_detail(self.root, cid, sid, physical, source, title=title, children=children,
+                                        timeline=timeline)
             if source == 'claude-recall':
                 model['story']['subtitle'] = 'This view shows submitted prompts from the Claude Code input history.'
             origins = {child: (ctx, journal) for ctx, child, journal, _, _ in children}
@@ -275,11 +283,19 @@ class LibraryViewer:
                 review = load_review(self.root, model, index)
                 if review is not None:
                     model['semantic'] = review
+                workers = load_worker_reviews(self.root, model, index)
+                if workers:
+                    model['subagentReviews'] = workers
+                tasks = task_store.load_review(self.root, model, index)
+                if tasks is not None:
+                    bind_task_events(model, tasks)
+                    bind_stages(self.root, model, index, tasks)
+                    model['taskReview'] = tasks
         return SessionView(self.root, model, index, origins)
 
     def route(self, path, query):
         evidence = re.fullmatch(r'/api/evidence/([^/]{1,255})/([1-9][0-9]{0,9})', path)
-        if not evidence and path not in ('/api/library', '/api/session', '/api/events'):
+        if not evidence and path not in ('/api/library', '/api/session', '/api/events', '/api/review'):
             return None
         try:
             pairs = parse_qs(query, keep_blank_values=True, max_num_fields=12, errors='strict')
@@ -290,6 +306,13 @@ class LibraryViewer:
         params = {k: v[0] for k, v in pairs.items()}
         refresh = params.get('refresh') == '1'
         try:
+            if path == '/api/review':
+                if not params:
+                    return _json(dict(archive=archive_digest(self.root)))
+                with self.library_lock:
+                    self._library(refresh=True)
+                view = self._view(dict(params, refresh='1'), True)
+                return _json(dict(review=view.review_digest))
             if path == '/api/library':
                 with self.library_lock:
                     library = self._library(refresh)
@@ -299,7 +322,7 @@ class LibraryViewer:
                 return view.data
             if path == '/api/events':
                 return _json(view.events(params))
-            return _json(view.evidence(unquote(evidence[1]), int(evidence[2])))
+            return _json(view.evidence(unquote(evidence[1]), int(evidence[2]), target_only=params.get('field') == 'target'))
         except (OSError, KeyError, ValueError, TypeError, OverflowError, RecursionError, sqlite3.Error):
             raise RequestError(409, 'The selected recording could not be read. Refresh to retry.') from None
 

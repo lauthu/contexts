@@ -76,6 +76,8 @@ class Archive:
 
     def status(self):
         return {"root": str(self.root), "source": self.source, "id": self.identifier,
+                "portable_version": 2 if (self.root / "portable" / "format.json").is_file() else None,
+                "sync_configured": (self.root / ".contexts-local" / "sync.json").is_file(),
                 "exists": self.root.is_dir(), "codex_metadata": (self.root / ".codex-metadata.json").is_file()}
 
 

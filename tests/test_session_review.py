@@ -98,6 +98,23 @@ class SessionReviewTests(unittest.TestCase):
         self.assertIn("Tests are still running", str(story["summary"]))
         self.verify_refs(story, rows)
 
+    def test_generated_update_labels_are_separate_from_the_phase_title(self):
+        for when, label in [(60, "Progress update"), (1900, "Work resumed")]:
+            with self.subTest(label=label):
+                rows = [row("main", 1, 0, "user", "user.message", "Progress update · Check the drafts")]
+                rows.extend(row("main", i, i, "tool", "item.completed", "git status") for i in range(2, 6))
+                rows.extend([
+                    row("main", 6, when, "assistant", "item.completed", "All drafts are ready.", phase="commentary"),
+                    row("main", 7, when+210, "assistant", "item.completed", "Published.", phase="final_answer")])
+                story = automatic_story(model(), rows)
+                request, update = story["phases"]
+                self.assertEqual(request["title"], "Progress update · Check the drafts")
+                self.assertNotIn("titleLabel", request)
+                self.assertEqual(update["titleLabel"], label)
+                self.assertEqual(update["title"], "All drafts are ready.")
+                self.assertEqual(update["start"], rows[5]["at"])
+                self.verify_refs(story, rows)
+
     def test_reply_stays_with_its_work_even_after_a_long_wait(self):
         rows = [
             row("main", 1, 0, "user", "user.message", "Check the working tree"),

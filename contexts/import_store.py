@@ -11,6 +11,14 @@ from datetime import datetime
 from .store import SessionStore, _DIRECTORY, _EVENTS, _encode
 
 
+class JournalConflict(ValueError):
+    """The native snapshot cannot extend the recorded history."""
+
+    def __init__(self, message, journal):
+        super().__init__(message)
+        self.journal = journal
+
+
 @contextmanager
 def _temporary(directory):
     name = ".import-" + uuid.uuid4().hex
@@ -109,7 +117,7 @@ def _should_publish(directory, candidate, *, recover_partial=False):
             raise ValueError("existing journal must be a regular file with a single link")
         size = os.fstat(candidate.fileno()).st_size
         if info.st_size > size:
-            raise ValueError("source is shorter than the existing imported journal")
+            raise JournalConflict("source is shorter than the existing imported journal", info)
         candidate.seek(0)
         previous = b""
         while True:
@@ -117,7 +125,7 @@ def _should_publish(directory, candidate, *, recover_partial=False):
             if not chunk:
                 break
             if candidate.read(len(chunk)) != chunk:
-                raise ValueError("existing journal conflicts with the imported source")
+                raise JournalConflict("existing journal conflicts with the imported source", info)
             previous = chunk[-1:]
         if previous not in (b"", b"\n") and not recover_partial:
             raise ValueError("existing journal ends in a partial record")
@@ -134,7 +142,7 @@ def write_import(root, context_id, session_id, records):
     return changed, count
 
 
-def import_snapshot(store, records, *, recover_partial=False):
+def import_snapshot(store, records, *, recover_partial=False, on_conflict=None):
     """Publish under the native import lock and return the locked journal stat.
 
     Tail recovery accepts an unfinished line only if all its existing bytes
@@ -154,7 +162,13 @@ def import_snapshot(store, records, *, recover_partial=False):
             # ordinary journal readers and writers. The lock also protects our
             # prefix check against an append between comparison and rename.
             fcntl.flock(directory, fcntl.LOCK_EX)
-            changed = _should_publish(directory, candidate, recover_partial=recover_partial)
+            try:
+                changed = _should_publish(directory, candidate, recover_partial=recover_partial)
+            except JournalConflict:
+                if on_conflict is not None:
+                    candidate.seek(0)
+                    on_conflict(store, candidate)
+                raise
             if changed:
                 os.fsync(candidate.fileno())
                 os.replace(name, _EVENTS, src_dir_fd=directory, dst_dir_fd=directory)

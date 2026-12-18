@@ -41,6 +41,154 @@ class ViewerDetailTests(unittest.TestCase):
         self.assertEqual(event_excerpt(status), ("Claude Code status", "Client update"))
         self.assertEqual(event_excerpt(note), ("Manual note", "Manual entry"))
 
+    def test_timeline_preserves_public_lines_and_limits_text_without_clipping_evidence(self):
+        question = "Check this output\n\n  first line\n    next line"
+        answer = "Start\n" + "public reply " * 90 + "End"
+        rows = self.write([
+            ("user.message", {"text": question}),
+            ("note", {"text": "Review\nthis note"}),
+            ("item.started", {"item": {"type": "commandExecution", "command": "git status --ignored PRIVATE"}}),
+            ("command.delta", {"item_id": "hidden", "text": "STREAM_PRIVATE"}),
+            ("item.completed", {"item": {"type": "commandExecution", "status": "failed",
+                                        "aggregatedOutput": "OUTPUT_PRIVATE"}}),
+            ("item.completed", {"item": {"type": "agentMessage", "phase": "commentary",
+                                        "text": "Progress\nnext step"}}),
+            ("item.completed", {"item": {"type": "agentMessage", "phase": "final_answer", "text": answer}}),
+        ])
+        model, _ = self.build()
+        trace = model["agents"][0]["events"]
+        self.assertEqual([event["seq"] for event in trace], list(range(1, 8)))
+        self.assertEqual(trace[0]["message"], question)
+        self.assertEqual(trace[1]["message"], "Review\nthis note")
+        self.assertNotIn("truncated", trace[1])
+        self.assertEqual(trace[2]["preview"], "git status")
+        self.assertEqual(trace[4]["status"], "failed")
+        for event in trace[2:5]:
+            self.assertNotIn("message", event)
+        self.assertNotIn("PRIVATE", json.dumps(model))
+        self.assertEqual(trace[5]["phase"], "commentary")
+        self.assertEqual(trace[6]["phase"], "final_answer")
+        self.assertEqual(trace[6]["message"], answer[:1000])
+        self.assertTrue(trace[6]["truncated"])
+        self.assertEqual(public_evidence_text(rows[6]), answer)
+
+    def test_only_adjacent_repeat_deliveries_of_the_same_full_reply_are_linked(self):
+        def reply(item_id, suffix):
+            return "item.completed", {"item": {"type": "agentMessage", "id": item_id,
+                                                "text": "One line. " * 110 + suffix, "phase": "final_answer"}}
+
+        self.write([reply("a", "tail"), reply("a", "tail"), reply("a", "changed"),
+                    reply("b", "changed"), ("user.message", {"text": "Again"}), reply("b", "changed")])
+        trace = self.build()[0]["agents"][0]["events"]
+        self.assertEqual([e.get("repeatOf") for e in trace], [None, 1, None, None, None, None])
+
+    def test_timeline_fragments_keep_spacing_and_redact_across_boundaries(self):
+        self.write([
+            ("assistant.delta", {"item_id": "answer_PRIVATE", "text": "A "}),
+            ("assistant.delta", {"item_id": "answer_PRIVATE", "text": "line\n  next"}),
+            ("item.completed", {"item": {"type": "agentMessage", "id": "answer_PRIVATE", "text": "A line\n  next"}}),
+            ("assistant.delta", {"item_id": "second", "text": "access_to"}),
+            ("assistant.delta", {"item_id": "second", "text": "ken=SECRET_PRIVATE"}),
+        ])
+        trace = self.build()[0]["agents"][0]["events"]
+        self.assertEqual(trace[0]["message"] + trace[1]["message"], trace[2]["message"])
+        self.assertEqual(len({event["itemId"] for event in trace[:3]}), 1)
+        self.assertNotEqual(trace[0]["itemId"], trace[3]["itemId"])
+        self.assertNotIn("_PRIVATE", json.dumps(trace))
+
+    def test_timeline_summarizes_completed_commands_without_arguments_or_output(self):
+        def command(cmd, code, kind="item.completed"):
+            return kind, {"item": {"type": "commandExecution", "command": cmd, "exitCode": code,
+                                   "status": "failed" if code else "completed", "stdout": "LOG_PRIVATE"}}
+
+        self.write([
+            command(["/bin/zsh", "-lc", 'q=/tmp/PRIVATE; cd "$q"; cat file; rg "expr; git" | head'], 1),
+            command("cat > OUT_PRIVATE <<'PY'\nrg ARG_PRIVATE\nPY", 0),
+            command(["/usr/bin/python3", "SCRIPT_PRIVATE", ";", "rm"], True),
+            command("bash -lc 'set -e; pwd && tail FILE_PRIVATE'", "1"),
+            command("custom-tool rg head", None),
+            command("cat FILE_PRIVATE", 0, kind="item.started"),
+            ("item.completed", {"item": {"type": "commandExecution", "command": "rm", "channel": "analysis"}}),
+        ])
+        model, _ = self.build()
+        trace = model["agents"][0]["events"]
+        self.assertEqual(len(trace), 6)
+        self.assertEqual([e["commandLabel"] for e in trace if e.get("command")],
+                         ["cat · rg · head", "cat", "python3", "pwd · tail", "Command"])
+        self.assertEqual([e["exitCode"] for e in trace if "exitCode" in e], [1, 0])
+        self.assertEqual(trace[0]["status"], "failed")
+        self.assertNotIn("command", trace[-1])
+        self.assertNotIn("PRIVATE", json.dumps(model))
+        plain, _ = build_detail(self.root, self.context, self.sid, self.physical, "custom",
+                                title="Local session", timeline=False)
+        self.assertEqual(plain["story"], model["story"])
+        self.assertTrue(all(set(e) == {"seq", "at", "kind"} for e in plain["agents"][0]["events"]))
+
+    def test_undispatched_message_keeps_its_result_separate_from_deliveries(self):
+        self.write([
+            ("item.started", {"item": {"type": "rolloutToolCall", "id": "s", "name": "send_message",
+                                        "arguments": {"target": "worker", "message": "BODY_PRIVATE"}}}),
+            ("item.completed", {"item": {"type": "rolloutToolCall", "id": "s", "output": "aborted before dispatch"}}),
+            ("item.started", {"item": {"type": "rolloutToolCall", "id": "u", "name": "send_message",
+                                        "arguments": {"target": "worker", "message": "BODY_PRIVATE"}}}),
+        ])
+        model, _ = build_detail(self.root, self.context, self.sid, self.physical, "custom",
+                                children=[(self.context, "child", "child", self.sid, "worker")])
+        canceled, _, pending = model["agents"][0]["events"]
+        self.assertEqual(canceled["unsentSeq"], 2)
+        self.assertEqual(canceled["intendedPeerId"], "child")
+        self.assertNotIn("peerId", canceled)
+        self.assertNotIn("unsentSeq", pending)
+        self.assertNotIn("intendedPeerId", pending)
+        self.assertNotIn("BODY_PRIVATE", json.dumps(model))
+
+    def test_transfer_links_are_thread_local_unambiguous_and_body_free(self):
+        def start(call, name="spawn_agent", **args):
+            return "item.started", {"item": {"type": "rolloutToolCall", "name": name, "id": call,
+                                             "arguments": json.dumps(args)}}
+
+        def activity(call, peer, **extra):
+            return "item.completed", {"item": {"type": "subAgentActivity", "id": call,
+                                               "agentThreadId": peer, **extra}}
+
+        self.write([
+            start("CALL_PRIVATE", task_name="job", message="Run the tests"),
+            activity("CALL_PRIVATE", "worker"),
+            activity("send", "worker"),
+            start("send", "collaboration.send_message", message="BODY_PRIVATE"),
+            start("follow", "followup_task"), activity("follow", "worker"),
+            start("outside"), activity("outside", "UNKNOWN_PRIVATE"),
+            start("duplicate"), activity("duplicate", "worker"), activity("duplicate", "other"),
+            start("hidden"), activity("hidden", "worker", visibility="private"),
+            start("other", "exec_command"), activity("other", "worker"),
+            start("orphan", "send_message", message="MORE_PRIVATE"),
+            start("reused"), start("reused"), activity("reused", "other"),
+            start("mixed"), activity("mixed", "worker"), activity("mixed", "UNKNOWN_PRIVATE"),
+        ])
+        root_path = self.path
+        self.path = self.root / self.context / "sessions" / "worker" / "events.jsonl"
+        self.path.parent.mkdir()
+        self.write([activity("orphan", "other")])
+        children = [(self.context, name, name, self.sid, name) for name in ("worker", "other")]
+        model, index = build_detail(self.root, self.context, self.sid, self.physical, "custom", children=children)
+        trace = model["agents"][0]["events"]
+        self.assertEqual([(e["seq"], e["peerId"]) for e in trace if "peerId" in e],
+                         [(1, "worker"), (4, "worker"), (5, "worker")])
+        self.assertEqual([(e["seq"], e["transfer"]) for e in trace if "transfer" in e],
+                         [(4, "send"), (5, "assign"), (16, "send")])
+        self.assertEqual((trace[0]["taskName"], trace[0]["taskText"]), ("job", "Run the tests"))
+        self.assertNotIn("PRIVATE", json.dumps(model))
+        # The tree projection must derive the same fields using only its visible offsets.
+        for sid, path in ((self.sid, root_path), ("worker", self.path)):
+            journal = self.root / ("codex-" + sid) / "sessions" / sid / "events.jsonl"
+            journal.parent.mkdir(parents=True)
+            journal.write_bytes(path.read_bytes())
+        plain, _ = build_detail(self.root, self.context, self.sid, self.physical, "custom",
+                                children=children, timeline=False)
+        self.assertEqual(plain["story"], model["story"])
+        describe_tree(self.root, plain, index)
+        self.assertEqual(plain["agents"], model["agents"])
+
     def test_semantic_summary_and_frozen_index_without_native_db(self):
         records = self.write([
             ("session.started", {}), ("user.message", {"text": "Check the first experiment"}),
@@ -130,11 +278,27 @@ class ViewerDetailTests(unittest.TestCase):
             ("item.completed", {"item": {"type": "agentMessage", "phase": "final_answer",
                                         "text": "Review complete.[binary data omitted]<oai-mem-citation>PRIVATE_CITATION"}}),
         ])
-        story = json.dumps(self.build()[0]["story"], ensure_ascii=False)
+        model, _ = self.build()
+        trace = model["agents"][0]["events"]
+        self.assertEqual((trace[1]["taskName"], trace[1]["taskText"]), ("review", "Check the sort order"))
+        self.assertTrue(all("taskText" not in row for row in trace[2:]))
+        story = json.dumps(model["story"], ensure_ascii=False)
         self.assertIn("Check the sort order", story)
         self.assertIn("Review complete", story)
         for excluded in ("SECRET_FIELD", "HISTORY_FIELD", "UNDOCUMENTED_FIELD", "PRIVATE_CITATION", "[binary data omitted]"):
-            self.assertNotIn(excluded, story)
+            self.assertNotIn(excluded, json.dumps(model))
+
+    def test_timeline_describes_only_the_task_in_a_namespaced_spawn_call(self):
+        args = {"task_name": "review", "message": "Check api_key=KEY_PRIVATE\n" + "another step " * 50,
+                "other": "ARG_PRIVATE"}
+        self.write([("item.started", {"item": {"type": "rolloutToolCall", "name": "functions.spawn_agent",
+                                                "arguments": json.dumps(args)}})])
+        model, _ = self.build()
+        event = model["agents"][0]["events"][0]
+        self.assertEqual(event["taskName"], "review")
+        self.assertEqual(len(event["taskText"]), 220)
+        self.assertTrue(event["taskText"].startswith("Check api_key=[redacted] another step"))
+        self.assertNotIn("_PRIVATE", json.dumps(model))
 
     def test_legacy_tree_and_generic_evidence_share_filters_and_support_streams(self):
         from contexts.session_web import evidence_data, _open_journal

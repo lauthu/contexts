@@ -7,26 +7,35 @@
   <title>Session viewer · Contexts</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/library.js" defer></script>
+  <script src="/worklog.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
   <div class="top-inner">
-    <a class="brand" href="#top" aria-label="Contexts home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Contexts</a>
+    <a class="brand" href="#top" aria-label="Contexts home">
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="9" fill="#0a766a"/>
+        <path d="M7 12l9-5 9 5-9 5z" fill="#fff"/>
+        <path d="M7 16l9 5 9-5M7 20.5l9 5 9-5" stroke="#92e2cd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>Contexts
+    </a>
+    <button id="drawer-toggle" hidden aria-expanded="false" aria-controls="explorer" aria-label="Browse sessions">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+      Sessions <kbd>⌘ K</kbd>
+    </button>
     <div class="library-header" hidden>
       <div id="location-top"></div>
+      <div id="library-location" hidden></div>
       <button type="button" class="quiet-btn copy-link" hidden>Copy link</button>
     </div>
-    <button id="drawer-toggle" hidden aria-expanded="false" aria-controls="explorer">Sessions</button>
-    <nav aria-label="On this page"><a href="#timeline">Timeline</a><a href="#summary">Session summary</a><a href="#phases">Phases</a></nav>
   </div>
 </header>
-<div class="workspace-shell">
 <aside id="explorer" hidden aria-label="Sessions">
-  <div class="explorer-head"><h2>Sessions</h2><span id="archive-name" hidden></span><button id="refresh-library" aria-label="Refresh session list" class="quiet-btn" type="button">Refresh</button></div>
+  <div class="explorer-head"><h2>Sessions</h2><span id="archive-name" hidden></span><button id="refresh-library" aria-label="Refresh session list" class="quiet-btn" type="button">Refresh</button><button id="drawer-close" class="close" aria-label="Close sessions">×</button></div>
   <label class="search-box">
     <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><path d="m12 12 5.5 5.5"/></svg>
-    <input id="library-search" type="search" autocomplete="off" aria-keyshortcuts="Control+k Meta+k" aria-label="Search sessions" placeholder="Title, ID, or subagent"><kbd>⌘ K</kbd>
+    <input id="library-search" type="search" autocomplete="off" aria-keyshortcuts="Control+k Meta+k" aria-label="Search sessions" placeholder="Title, ID, or subagent">
   </label>
   <div id="provider-filter" role="group" aria-label="Filter by client"></div>
   <div class="directory-info">
@@ -38,73 +47,69 @@
 </aside>
 <button id="drawer-backdrop" type="button" aria-label="Close session list" hidden></button>
 <main id="top">
-  <div id="library-location" hidden></div>
-  <section id="context-overview" class="panel" hidden></section>
+  <section id="context-overview" hidden></section>
   <div id="status" class="status" role="status">Loading session…</div>
   <div id="page" hidden>
-    <section class="hero" aria-labelledby="title">
-      <div class="hero-copy"><h1 id="title"></h1><p id="subtitle"></p></div>
-      <div class="capture"><span class="clock-mark" aria-hidden="true"></span><div><span>Snapshot · Shanghai time</span><time id="capture"></time></div></div>
-    </section>
-    <div id="highlight" class="highlight" hidden><span id="highlight-text"></span><a href="#summary">View summary <span aria-hidden="true">↓</span></a></div>
-    <div class="metrics" id="metrics" aria-label="Session overview"></div>
-    <nav id="work-tabs" hidden aria-label="Session views"></nav>
-    <section id="semantic" hidden aria-labelledby="semantic-title">
-      <div class="review-jump">
-        <select id="review-select" aria-label="Jump to a review phase"></select>
-        <button type="button" class="quiet-btn" id="review-prev" aria-label="Previous phase">↑</button>
-        <button type="button" class="quiet-btn" id="review-next" aria-label="Next phase">↓</button>
+    <nav id="outline" aria-label="Session outline">
+      <div class="outline-heading"><h2>Session outline</h2><span id="phase-count"></span></div>
+      <div id="phase-index"></div>
+      <div class="outline-footer">
+        <button id="first-event">Start</button>
+        <button id="last-event">Latest</button>
       </div>
-      <div id="review-content"></div>
-      <nav id="review-index" aria-label="Semantic review contents"></nav>
-    </section>
-    <section id="event-records" class="panel records-panel" hidden aria-labelledby="events-title">
-      <div class="records-head">
-        <h2 id="events-title">Events</h2><p id="records-count" role="status"></p>
+    </nav>
+    <div class="reader">
+      <header class="hero">
+        <div class="hero-heading">
+          <h1 id="title"></h1>
+          <div class="review-controls">
+            <div id="review-available"></div>
+            <button id="summary-toggle" aria-expanded="false" aria-controls="summary">Session summary</button>
+          </div>
+        </div>
+        <p id="subtitle" hidden></p>
+        <div id="metrics"></div>
+        <div id="task-coverage" hidden></div>
+        <section id="summary" hidden aria-labelledby="summary-title">
+          <h2 id="summary-title">Session summary</h2><div id="summary-list"></div>
+          <div id="summary-source"></div>
+        </section>
+      </header>
+      <div class="filter-bar">
+        <div class="filter-line">
+          <h2>Timeline</h2>
+          <div id="role-filters" role="group" aria-label="Show activity"></div>
+          <button id="find-toggle" class="icon-button" aria-label="Search timeline" aria-expanded="false" title="Search timeline" aria-controls="find-row"></button>
+        </div>
+        <div id="find-row" hidden>
+          <input type="search" id="find" aria-label="Find in visible timeline" placeholder="Search messages, agent names and tool labels">
+          <span id="matches" aria-live="polite"></span>
+          <button id="clear-find" class="close" aria-label="Clear search">×</button>
+        </div>
+        <div id="active-agent" hidden></div>
+        <label id="mobile-jump"><span>Phase</span><select id="jump" aria-label="Jump to phase"></select></label>
       </div>
-      <div class="records-filters">
+      <div id="timeline" aria-label="Session timeline"></div>
+      <div id="end"></div>
+    </div>
+  </div>
+</main>
+<dialog id="event-records" aria-labelledby="events-title">
+  <div class="dialog-header"><h2 id="events-title">Event log</h2><button type="button" class="quiet-btn copy-link" hidden>Copy link</button><button type="button" id="close-records" class="close" aria-label="Close event log">×</button></div>
+  <div class="records-filters">
         <label class="select-wrap"><span>Phase</span><select id="record-phase" aria-label="Filter events by phase"></select></label>
         <label class="select-wrap"><span>Agent</span><select id="record-agent" aria-label="Filter events by agent"></select></label>
         <label class="select-wrap"><span>Type</span><select id="record-kind" aria-label="Filter events by type"></select></label>
         <button class="quiet-btn" type="button" id="clear-filters">Reset filters</button>
       </div>
-      <div id="record-pages"></div>
+      <div class="records-heading"><p id="records-count" role="status"></p><div id="record-pages"></div></div>
       <div id="record-rows"></div>
       <div id="record-bottom"></div>
-    </section>
-    <section id="timeline" class="panel chart-panel" aria-labelledby="chart-title">
-      <div class="chart-head">
-        <div><h2 id="chart-title">Timeline</h2><p class="range" id="range"></p></div>
-        <div class="controls">
-          <label class="select-wrap"><span>Phase</span><select id="phase-select" aria-label="Zoom to phase"></select></label>
-          <label class="select-wrap"><span>Agent</span><select id="agent-select" aria-label="Filter by agent"></select></label>
-        </div>
-      </div>
-      <div class="legend" id="legend" aria-label="Event legend"></div>
-      <div id="phase-key" class="phase-key" role="group" aria-label="Select a phase"></div>
-      <div class="chart" id="chart"></div>
-      <div class="chart-foot"><span id="plot-stats"></span><span class="interaction-hint">Select an event to see the original record</span></div>
-      <div id="phase-detail" class="phase-detail" hidden></div>
-    </section>
-    <section id="summary" class="story-section" aria-labelledby="summary-title">
-      <div class="section-heading">
-        <h2 id="summary-title">Session summary</h2>
-        <a id="summary-phases" class="section-link" href="#phases" hidden>View phases</a>
-      </div>
-      <nav id="stage-index" aria-label="Jump to a phase" hidden></nav>
-      <div id="summary-list" class="summary-list"></div>
-    </section>
-    <section id="phases" class="story-section" aria-labelledby="phases-title">
-      <h2 id="phases-title">Phases</h2><div id="phase-list" class="phase-list"></div>
-    </section>
-  </div>
-</main>
-</div>
+</dialog>
 <dialog id="evidence" aria-labelledby="evidence-title">
   <div class="dialog-header"><h2 id="evidence-title">Original record</h2><button type="button" class="quiet-btn copy-link" hidden>Copy link</button><button type="button" id="close-evidence" class="close" aria-label="Close original record">×</button></div>
-  <div class="dialog-content"><label id="cluster-label" hidden>Events at this point <select id="cluster-events"></select></label><div id="evidence-meta" class="evidence-meta"></div><pre id="evidence-text" tabindex="0"></pre><div id="event-id" class="event-id"></div></div>
+  <div class="dialog-content"><label id="cluster-label" hidden>Related events <select id="cluster-events"></select></label><div id="evidence-meta" class="evidence-meta"></div><pre id="evidence-text" tabindex="0"></pre><div id="event-id" class="event-id"></div></div>
 </dialog>
 <div id="notice" role="status" hidden></div>
-<div id="tip" class="tip" role="tooltip" hidden></div>
 </body>
 </html>

@@ -24,7 +24,8 @@ def package(destination):
     paths = [Path(".claude-plugin/plugin.json"), Path(".codex-plugin/plugin.json"),
              Path("hooks/hooks.json"), Path("hooks/codex.json"), Path("ctx")]
     paths.extend(sorted(path.relative_to(REPO) for path in (REPO / "contexts").glob("*.py")))
-    paths.extend(Path("contexts/web_assets") / name for name in ("index.html", "app.js", "library.js", "style.css"))
+    paths.extend(Path("contexts/web_assets") / name for name in
+                 ("index.html", "app.js", "library.js", "worklog.js", "style.css"))
     for path in paths:
         source = REPO / path
         if source.resolve() != source or not stat.S_ISREG(source.lstat().st_mode):

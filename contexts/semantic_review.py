@@ -139,16 +139,21 @@ def evidence_packets(root, model, index):
 def ask_codex(packets, codex="codex", *, language="English", timeout=600):
     if language not in ("English", "Simplified Chinese"):
         raise ValueError("Unsupported review language")
+    length = "90 to 190 characters" if language == "Simplified Chinese" else "50 to 100 words"
+    instructions = _INSTRUCTIONS.format(language=language, length=length)
+    return run_codex(instructions, packets, _SCHEMA, codex, timeout=timeout)
+
+
+def run_codex(instructions, packets, schema_doc, codex, *, timeout=600):
+    """Run a schema-constrained, read-only review outside the caller's project."""
     executable = shutil.which(codex)
     if not executable:
         raise ValueError("Codex CLI not found. Set --codex to its executable path.")
-    length = "90 to 190 characters" if language == "Simplified Chinese" else "50 to 100 words"
-    instructions = _INSTRUCTIONS.format(language=language, length=length)
     prompt = instructions + json.dumps(packets, ensure_ascii=False, separators=(",", ":"))
     with tempfile.TemporaryDirectory(prefix="contexts-review-") as folder:
         schema = Path(folder) / "schema.json"
         result = Path(folder) / "review.json"
-        schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")
+        schema.write_text(json.dumps(schema_doc), encoding="utf-8")
         args = [os.path.abspath(executable), "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "read-only",
                 "--disable", "shell_tool", "--disable", "memories", "--disable", "hooks",
                 "--disable", "multi_agent", "--skip-git-repo-check", "--output-schema", str(schema),

@@ -44,6 +44,28 @@ class LibraryViewerTests(unittest.TestCase):
             self.get('/api/evidence/second/1', context='alpha', session='first')
         self.assertEqual(error.exception.status, 404)
 
+    def test_write_target_is_a_separately_verified_basename(self):
+        journal = self.root / 'alpha/sessions/s/events.jsonl'
+        journal.parent.mkdir(parents=True)
+        def command(seq, script):
+            item = dict(type='commandExecution', command=['/bin/zsh', '-lc', script],
+                        exitCode=0, aggregatedOutput='OUTPUT_PRIVATE')
+            return json.dumps(dict(seq=seq, event_id=str(seq), ts=f'2026-01-01T01:00:0{seq}Z',
+                                   kind='item.completed', payload=dict(item=item))) + '\n'
+        first = command(1, "q=/tmp; cat > project/tool.py <<'PY'\nprint(1)\nPY")
+        second = command(2, "cat ~/.codex/sessions/rollout-test.jsonl; cat >> a.md <<'E'\nE")
+        journal.write_text(first + second)
+        view = self.get('/api/session')
+        self.assertNotIn('tool.py', json.dumps(view))
+        self.assertEqual(view['agents'][0]['events'][0]['fileAction'], 'Write Python file')
+        params = dict(view=view['viewVersion'], field='target')
+        self.assertEqual(self.get('/api/evidence/s/1', **params), {'target': 'tool.py'})
+        self.assertEqual(self.get('/api/evidence/s/2', **params), {'target': None})
+        journal.write_text(first.replace('tool.py', 'more.py') + second)
+        with self.assertRaises(RequestError) as caught:
+            self.get('/api/evidence/s/1', **params)
+        self.assertEqual(caught.exception.status, 409)
+
     def test_newest_first_filter_and_explicit_refresh(self):
         self.append('alpha', 's', 1, 'old')
         self.append('alpha', 's', 2, 'closed', 'session.ended')
@@ -122,6 +144,9 @@ class LibraryViewerTests(unittest.TestCase):
             self.assertEqual(self.get('/api/events', **pinned)['total'], 1)
         # Same seq, visible type, event ID, timestamps and serialized length.
         path.write_bytes(path.read_bytes().replace(b'"old"', b'"new"'))
+        with self.assertRaises(RequestError) as page:
+            self.get('/api/events', **pinned)
+        self.assertEqual(page.exception.status, 409)
         with self.assertRaises(RequestError) as caught:
             self.get('/api/evidence/s/1', **pinned)
         self.assertEqual(caught.exception.status, 409)
@@ -249,6 +274,43 @@ class LibraryViewerTests(unittest.TestCase):
         for r in refs:
             event = self.get('/api/evidence/' + r['session'] + '/' + str(r['seq']), **pick)
             self.assertIn('callback', event['text'])
+
+    def test_native_timeline_describes_only_the_owned_events_in_each_lane(self):
+        root, child = [f'00000000-0000-0000-0000-{n:012}' for n in (1, 2)]
+        home = self.root / 'missing-home'
+        home.mkdir()
+        with sqlite3.connect(home / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads(id, name)')
+            db.executemany('INSERT INTO threads VALUES (?,?)', [(root, 'main'), (child, 'worker')])
+            db.execute('CREATE TABLE thread_spawn_edges(parent_thread_id, child_thread_id)')
+            db.execute('INSERT INTO thread_spawn_edges VALUES (?,?)', (root, child))
+        for sid, rows in [
+            (root, [('user.message', dict(text='Main request'))]),
+            (child, [('user.message', dict(text='Task\nassignment')),
+                     ('item.started', dict(item=dict(type='commandExecution', command='git diff PRIVATE'))),
+                     ('item.completed', dict(item=dict(type='agentMessage', phase='final_answer', text='Done.'))),
+                     ('item.completed', dict(item=dict(type='agentMessage', phase='analysis', text='PRIVATE')))]),
+        ]:
+            path = self.root / ('codex-' + sid) / 'sessions' / sid / 'events.jsonl'
+            path.parent.mkdir(parents=True)
+            with path.open('w') as stream:
+                for seq, (kind, payload) in enumerate(rows, 1):
+                    event = dict(seq=seq, event_id=f'{sid}-{seq}', source_id=f'native-import:{seq}',
+                                 ts=f'2026-01-01T01:00:{seq:02}Z', kind=kind, payload=payload)
+                    stream.write(json.dumps(event) + '\n')
+        view = self.get('/api/session', context='codex-' + root, session=root)
+        main, worker = view['agents']
+        self.assertEqual(main['events'][0]['message'], 'Main request')
+        self.assertEqual(worker['events'][0]['message'], 'Task\nassignment')
+        self.assertEqual(worker['events'][1]['preview'], 'git diff')
+        self.assertEqual(worker['events'][2]['phase'], 'final_answer')
+        self.assertEqual(view['eventCount'], 4)
+        self.assertNotIn('PRIVATE', json.dumps(view))
+        pinned = dict(view['selection'], view=view['viewVersion'])
+        page = self.get('/api/events', agent=child, **pinned)
+        self.assertEqual([e['seq'] for e in page['items']], [3, 2, 1])
+        self.assertNotIn('message', page['items'][0])
+        self.assertEqual(self.get('/api/evidence/' + child + '/3', **pinned)['text'], 'Done.')
 
     def test_claude_main_shows_only_its_imported_children(self):
         sid = '00000000-0000-0000-0000-000000000010'

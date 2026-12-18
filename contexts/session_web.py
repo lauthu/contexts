@@ -9,12 +9,13 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
-from .viewer_detail import describe_tree, open_detail_journal, public_evidence_text
+from .viewer_detail import describe_tree, open_detail_journal, public_evidence_text, write_target
 
 _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/library.js": ("library.js", "text/javascript; charset=utf-8"),
+    "/worklog.js": ("worklog.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -73,7 +74,9 @@ def _open_journal(root, sid):
     return open_detail_journal(root, "codex-" + sid, sid)
 
 
-def evidence_data(record, sid, seq):
+def evidence_data(record, sid, seq, *, target_only=False):
+    if target_only:
+        return {"target": write_target(record)}
     return {"session": sid, "seq": seq, "at": record["ts"], "kind": record["kind"],
             "text": public_evidence_text(record), "eventId": record["event_id"]}
 
@@ -147,7 +150,7 @@ def make_handler(model, index, journals, assets):
             if seq in index.get(sid, {}):
                 try:
                     record = index[sid].read(journals[sid], seq)
-                    return _json(evidence_data(record, sid, seq))
+                    return _json(evidence_data(record, sid, seq, target_only=query == "field=target"))
                 except (OSError, ValueError, IndexError, KeyError):
                     raise RequestError(409, "Snapshot event unavailable") from None
         return None

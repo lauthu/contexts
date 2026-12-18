@@ -21,5 +21,6 @@ contexts = [
     "web_assets/index.html",
     "web_assets/app.js",
     "web_assets/library.js",
+    "web_assets/worklog.js",
     "web_assets/style.css",
 ]

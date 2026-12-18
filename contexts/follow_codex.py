@@ -18,7 +18,7 @@ import time
 from .archive import initialize, resolve_archive
 from .archive_metadata import snapshot_metadata
 from .import_codex import _NATIVE_NAME
-from .import_store import _staging_lock, _write_candidate, import_snapshot
+from .import_store import JournalConflict, _staging_lock, _write_candidate, import_snapshot
 from .rollout_decode import RolloutCursor, iter_rollout
 from .store import SessionStore
 from .views import render
@@ -119,7 +119,7 @@ def _roots(home, root):
 
 
 class RolloutFollower:
-    def __init__(self, home, root, sid, *, path=None):
+    def __init__(self, home, root, sid, *, path=None, on_conflict=None):
         if not _UUID.fullmatch(sid):
             raise ValueError("expected a lowercase native session UUID")
         self.home, root = _roots(home, root)
@@ -131,11 +131,13 @@ class RolloutFollower:
         self.source = None
         self.journal = None
         self.anchor = None
+        self.on_conflict = on_conflict
 
     def _bootstrap(self, source, limit, stats):
         cursor = RolloutCursor()
         events = iter_rollout(source, limit, stats, cursor=cursor)
-        changed, count, output = import_snapshot(self.store, events, recover_partial=True)
+        changed, count, output = import_snapshot(self.store, events, recover_partial=True,
+                                                on_conflict=self.on_conflict)
         self.cursor, self.count, self.journal = cursor, count, _fingerprint(output)
         return changed
 
@@ -190,7 +192,17 @@ class RolloutFollower:
                 if incremental:
                     changed = self._append(source, info.st_size, stats)
                 else:
-                    changed = self._bootstrap(source, info.st_size, stats)
+                    try:
+                        changed = self._bootstrap(source, info.st_size, stats)
+                    except JournalConflict as exc:
+                        if self.on_conflict is None:
+                            raise
+                        # The callback saved this exact snapshot. Recheck the entire
+                        # prefix whenever either version changes, without busy retries.
+                        self.cursor = None
+                        self.source, self.journal = mark, _fingerprint(exc.journal)
+                        return dict(session=self.store.session_id, changed=False, added=0,
+                                    quarantined=True)
                 if os.fstat(source.fileno()).st_size < info.st_size:
                     raise ValueError("native rollout shrank during polling")
                 self.source = mark
@@ -218,10 +230,13 @@ _MAX_CURSORS = 24
 
 
 class FollowService:
+    on_conflict = None
+
     def __init__(self, home, root, selected=None):
         self.home, self.root = _roots(home, root)
         self.selected = selected
         self.checked = {}
+        self.quarantined = set()
         self.cursors = {}
         self.running = {}
         self.failures = {}
@@ -272,7 +287,7 @@ class FollowService:
 
     def _sync(self, sid, path, follower):
         if follower is None:
-            follower = RolloutFollower(self.home, self.root, sid, path=path)
+            follower = RolloutFollower(self.home, self.root, sid, path=path, on_conflict=self.on_conflict)
         follower.path = path
         return follower, follower.poll()
 
@@ -304,6 +319,10 @@ class FollowService:
             self.failures.pop(sid, None)
             self.retry.pop(sid, None)
             self.checked[sid] = follower.source, follower.journal
+            if result and result.get("quarantined"):
+                self.quarantined.add(sid)
+            else:
+                self.quarantined.discard(sid)
             if result is not None and result["changed"]:
                 self.metadata_due = min(self.metadata_due, time.monotonic() + 10)
             if time.time_ns() - follower.source[3] < _HOT_SECONDS * 10**9:

@@ -132,7 +132,7 @@ The JSON report lists source byte counts, SHA-256 digests, import counts and err
 
 ## Archive layout and durability
 
-An archive can be a local directory or a private repository you manage separately. Contexts never commits or pushes it automatically. Treat transcripts, tool outputs, indexes and reviews as private project data. Share only the source or installation package when distributing the application.
+An archive can be a local directory or a dedicated private Git repository. Local-only recording is the default. Git publication requires an explicit connection on each machine. Treat transcripts, tool outputs, indexes and reviews as private project data. Share only the source or installation package when distributing the application.
 
 | File relative to the archive | Contents |
 | --- | --- |
@@ -140,6 +140,8 @@ An archive can be a local directory or a private repository you manage separatel
 | `.codex-metadata.json` | Thread titles, agent names, creation times, parent relationships and turn ownership |
 | `<context_id>/.claude-tree.json` | Links between Claude Code sessions, subagents and input history |
 | `.semantic/<session_id>.json` | A semantic review tied to a specific version of the events |
+| `.semantic/<session_id>.tasks.json` | A task review with per-thread coverage, user requests and cited worker contributions |
+| `.semantic/<session_id>.stages.json` | Optional stages within reviewed tasks, each with a summary and original event references |
 | `.featured.json` | An optional featured review with `story` and `snapshot` objects |
 
 Codex imports update thread metadata. The follower refreshes it periodically. Before copying an archive, run `ctx archive snapshot` on the original machine, optionally with `--codex-home <path>`. This updates metadata only. Without saved relationships, individual logs remain readable but some subagents may lack a parent. Use `ctx viewer --codex-home ~/.codex` to supplement the archive with local metadata for that run.
@@ -215,6 +217,75 @@ The follower verifies existing records, fills gaps and then reads complete new l
 - To synchronize once and exit, add `--once`.
 - To pin a background service to one archive, use `ctx --archive /absolute/path/to/archive follow-codex --all`. The older `python3 -m contexts.follow_codex --home ~/.codex --root <path> --all` command also works.
 
+## Sync a private archive across machines
+
+Every machine runs the same CLI. A Git remote on `main` is the only transport. Each machine keeps a full local copy including the sessions it imports from other machines. Only one collector should own a given native source at a time, including on shared home directories. You can generate an AI review on another machine while its source session keeps growing.
+
+### Upgrade an existing Git archive
+
+Back up the entire directory, including ignored files and hidden metadata. Keep the source checkout outside the archive. Use a standalone Git checkout on branch `main` with a matching private `origin` and a clean staging area. Save any hand-edited reading views separately. Run these commands on the first machine.
+
+```sh
+ctx archive status
+ctx archive migrate       # Local commit only. Keeps the parent and all live journals.
+ctx archive restore       # Offline verification and local view reconstruction
+ctx sync --connect        # Pin the origin and archive ID on this machine and sync now
+ctx daemon install        # Start automatic capture and periodic Git sync
+ctx daemon status
+```
+
+Migration checks the committed log prefix and projects complete JSONL records into a fresh Git tree. An interruption during the branch transition can be recovered by rerunning `ctx archive migrate`. The previous commit remains available with the original local paths. To inspect that version, use a separate clone. Avoid switching branches, cleaning ignored files or pulling an upgrade into a running legacy archive. Its ignored files include unsent events.
+
+### Join an existing v2 archive
+
+On each additional machine, use a fresh checkout. A separate clone also works for an offline restore test. Inspect the remote and its access controls before connecting. The daemon uses your existing noninteractive Git access. A private remote gives its readers access to the stored content and Git history.
+
+```sh
+git clone <private-repository> ~/ContextArchives/personal
+ctx --archive ~/ContextArchives/personal archive restore
+ctx archive use ~/ContextArchives/personal
+ctx sync --connect
+ctx daemon install
+```
+
+For offline browsing, stop after `archive use`. Copy the optional local language profile separately. When moving a recording to a new owner, sync the old machine and fetch on the new one before continuing work. The CLI never writes into the agent's native history.
+
+### What gets synced
+
+The root `.contexts.json` keeps its existing ID and local reader contract. `portable/format.json` marks the Git format as version 2. Git tracks the following projection along with the archive identity and repository documentation.
+
+| Path under `portable/` | Content |
+| --- | --- |
+| `sessions/<context>/<session>/events/` | Manifest and numbered JSONL segments preserving exact bytes, IDs and sequence numbers |
+| `contexts/<context>/` | Context Markdown and optional Claude session tree |
+| `threads/<thread>/metadata.json` | Codex title, creation time, parent and turn ownership |
+| `threads/<thread>/review/` | Saved session, task, stage and subagent reviews and incremental workflow receipt |
+| `featured.json` | Optional curated snapshot and story |
+
+Segments target 4 MiB. A single event can occupy a standalone segment up to 64 MiB. Only the last segment may grow. Each manifest records inclusive event ranges, sizes and SHA-256 digests for segments and the whole journal. The live paths above remain available for plugins, evidence links and the viewer. Reading Markdown and indexes can be rebuilt locally. The local checkpoint, locks, credentials and service state stay out of Git. Manual semantic reviews still require an explicit command.
+
+### Sync and recovery
+
+`ctx sync` fetches the remote tip, validates the archive identity and paths, imports longer exact journal prefixes and merges sidecars against the last synced hashes. Changes are staged in a temporary directory with an isolated Git index. A racing push triggers a fresh fetch and replay, up to four attempts. Publication uses ordinary fast-forward pushes. Local working journals stay writable during publication. A successful push confirms delivery to the remote. Other machines see the data on their next sync.
+
+If histories diverge or a review is edited on two machines, sync stops and preserves both versions. Inspect the live file and its counterpart in `portable/` and reconcile them before retrying. For a remote change to a review that you want to keep, first back up your local version, then copy the selected remote version to the live path. Deletions require separate manual handling. Use `ctx sync --verify` for a full online check or `ctx archive restore` for an offline check. Neither generates AI summaries.
+
+### Background operation
+
+The daemon polls native Codex logs every two seconds and runs Git sync independently every five minutes by default. It retries failed syncs with backoff while recording continues locally. Stop a previous standalone follower before switching to the new service. The CLI supports macOS launchd and Linux systemd user services. On clusters without a service manager, use foreground mode on a persistent host or schedule `daemon once` against shared persistent storage.
+
+```sh
+ctx daemon run --interval 2 --sync-interval 300  # Foreground
+ctx daemon once                                 # One capture and sync pass
+ctx daemon install --no-sync                    # Optional capture-only service
+ctx daemon status
+ctx daemon uninstall
+```
+
+Only run one daemon per archive directory. Provide `--codex-home` when the source lives outside the default Codex directory. Claude Code archives imported with `ctx import-claude` participate in Git sync. Automatic discovery currently follows Codex.
+
+If a local native log no longer extends its recorded journal, the daemon preserves the journal and writes a separate normalized snapshot to `.contexts-local/conflicts/<session-id>/<sha256>.jsonl`. These snapshots stay on that machine. The daemon reports them under `capture.quarantined` separately from successful checks, retries when either file changes, and continues syncing the canonical archive. `daemon once` returns a nonzero exit code while conflicts remain. Back up both histories before manual reconciliation. Replacing existing events may invalidate review references.
+
 ## Browse the archive
 
 ```sh
@@ -223,15 +294,21 @@ ctx viewer --port 8765
 
 Open the address printed in the terminal. The page and its API listen only on the local loopback interface. All web assets are local.
 
-**Find a session.** The sidebar lists contexts by recent activity. Filter by client or press **⌘ K** or **Ctrl K** to search by title, ID or subagent name. Expand a context to choose a session. You can collapse subagents in the search results. **Locate** clears filters and finds the current session. Switch sources and versions in the detail pane.
+**Find a session.** Select **Sessions** or press **⌘ K** or **Ctrl K**. Search by title, ID or subagent name, filter by client, then expand a context to choose a session. **Locate** clears filters and finds the current session. Switch sources and versions in the top bar.
 
-**Read the overview.** The viewer builds an automatic review from the visible events in the selected source. It summarizes the goal, the main agent's reported progress or results, subagent contributions and recorded status. New requests to the main agent usually start a phase. For longer work, the viewer also considers delegation, tool activity and progress updates. It groups final replies with the work they describe. Hook-only sessions and sparse recordings show only the available evidence.
+**Follow the timeline.** Read from top to bottom. The left outline highlights the current phase as you scroll. Select a dot or title to jump to that phase, or use the phase selector on narrow screens. Times use Asia/Shanghai. User inputs are blue, main agent messages are teal and subagent work is purple. Expand a group of tool or session events to inspect individual log entries in order.
 
-**Inspect a phase.** Open **Phases** to see which agents were active and what each did. Select an agent to narrow the view or follow a citation to the original event. **Timeline** and **Events** share the phase and agent filters. Each phase includes its start and ends just before the next phase starts. The final phase includes the last event. Events appear newest first, 30 per page, with type filters and a page selector.
+**Trace an agent.** Select a subagent name to follow one worker. **Next reply** and **Assignment** connect tasks to recorded replies. Follow-ups during an open turn can share one reply. The viewer uses the recorded recipient when available and falls back to a unique worker name. An interrupted turn or a missing final reply is marked on the assignment. Search covers timeline previews, names, tool labels and event numbers.
 
-**Return to a record.** Select **Copy link** to preserve the session, source, version, filters and page. Copy from the event dialog to link to one record. Press **Esc** or use the browser's Back button to return to your previous position.
+**Inspect a worker's turn.** Expand **Work log** on an assignment or reply. It groups commands, message calls, progress updates and turn boundaries in time order. Select a row to see its original record. **Command issues** includes nonzero exit codes and failed or interrupted commands. Exit codes apply to the entire command. **File writes** recognizes literal shell redirections using `cat` with a here-document and requests just the target basenames when selected. These are attempted writes. Other tools and dynamically computed paths may be missing from this filter.
 
-**Refresh a running session.** Use **Refresh session** for new activity and **Refresh** in the sidebar to discover sessions. A **Latest** link reopens the current version, so event positions can shift. While a page is open, the viewer uses a consistent version for events and details. It checks content when reopening an event and asks you to refresh if the version expires or the record changes.
+**Follow communication.** Message calls show the direction of communication when available. Explicitly canceled sends are marked **Unsent**. A call alone cannot establish delivery. Some archives omit the assignment or message body. The viewer retains the available timestamps, participants and evidence links. Use **Copy link** with the work log open to share a local link to the selected filter.
+
+**Read the summary.** Open **Session summary** for goals, results and recorded status. Expand **Phase notes** or **Phase review** beside a phase title for the details and supporting events. The automatic review uses visible activity from the selected source. New requests to the main agent usually start a phase. Longer sessions also use delegation, tool activity and progress updates to identify phases.
+
+**Inspect original records.** Select an event number, log row or citation. Press **Esc** or use the browser's Back button to return to your reading position. For the full event log, select the event count in the session header. It lists records newest first, 30 per page, with phase, agent and type filters. **Copy link** in the log preserves those filters and the page. Copy from the original record dialog to link to one event.
+
+**Refresh a running session.** Use **Refresh session** in the top bar for new activity and **Refresh** in **Sessions** to discover sessions. A **Latest** link reopens the current version, so event positions can shift. While a page is open, the viewer uses a consistent version for events and details. It checks content when reopening an event and asks you to refresh if the version expires or the record changes.
 
 ### Generate a semantic review with Codex
 
@@ -241,13 +318,101 @@ For a recorded native Codex session, choose a paused or finished main thread and
 ctx semantic-review '<main thread UUID>'
 ```
 
-Open the session in the viewer, select **Native log** and **Latest**, then open **Semantic review**. If the page was already open, select **Refresh session**. From a curated snapshot, use **View latest semantic review**. Jump to any phase to inspect changes in goals, key decisions, failed attempts and conclusions. Follow a citation to the supporting event or open the corresponding timeline and event list.
+Open the session in the viewer, select **Native log** and **Latest**, then open **Session summary**. If the page was already open, select **Refresh session**. From a curated snapshot, use **Latest summary**. When a review matches the current recording, each **Phase review** shows goal changes, key decisions, failed attempts and conclusions with citations. When the recording changes, the viewer falls back to its automatic review until you generate a new matching review.
 
 **Data sent to the model.** Browsing and automatic reviews run locally. The explicit `semantic-review` command sends selected visible message excerpts from the main thread and subagents to the model through your signed-in Codex CLI. This may incur usage charges. Choose an executable with `--codex` and a location for native thread metadata with `--codex-home`. The CLI runs in a temporary directory in ephemeral, read-only mode. It ignores user configuration and uses the current process environment and existing credentials.
 
 The generator uses the automatic phase boundaries and the archive's review language. It prioritizes user requests and final replies, truncating or sampling excerpts to fit the budget. It excludes raw tool output. If a phase lacks enough visible evidence, generation stops and the previous version stays in place. Missing evidence of failure is marked in the viewer. Citation checks verify the event, phase and content version. Read the cited events to judge the conclusions.
 
 Contexts writes the result atomically to `.semantic/<main-thread-UUID>.json` in the archive. If the visible records change during generation, it rejects the stale result. Later updates hide outdated reviews until you regenerate them. Producing a review leaves the original logs and curated snapshots unchanged.
+
+### Review one session from Codex
+
+In a Codex chat opened in the Contexts checkout, invoke the [contexts-review skill](.agents/skills/contexts-review/SKILL.md) with a native Codex main thread ID or a unique session title.
+
+```text
+$contexts-review Investigate search latency
+```
+
+The same workflow is available from the CLI.
+
+```sh
+ctx review 'Investigate search latency'
+ctx review current                         # Uses CODEX_THREAD_ID in a Codex chat
+ctx review --open-only '<thread UUID>'     # Open the saved review without model calls
+```
+
+You can also paste a Codex thread link or a local Viewer session URL. Contexts uses only the thread identity from a link. It looks in the selected archive and opens **Native log** → **Latest**. Ambiguous titles return a list of candidates before any model call.
+
+One run summarizes the session, groups requests by objective, summarizes each task and its subagents, and asks Codex which tasks benefit from stages. It verifies citations against the archived events, starts or reuses a local Viewer for that archive and opens the task outline. Use `--no-browser` to get the verified link without opening a tab.
+
+Generation uses the signed-in Codex CLI and the archive's review language. It sends the visible excerpts described below and can consume model usage for task grouping, stage selection and each selected task. An unchanged completed run reuses its summaries, including decisions to keep tasks flat. The small `.semantic/<thread UUID>.workflow.json` file records the language and a digest of the validated review. A saved task review without this record may still need stage selection. Use `--refresh` to regenerate task summaries. If stage generation stops, the saved task review remains available.
+
+#### Update a running session
+
+Run the same command again, for example `$contexts-review current`. Each run freezes a separate sequence number for the main thread and every worker. Events arriving during the run appear in **New activity** and are picked up next time. Journals and curated snapshots remain unchanged.
+
+Contexts checks the earlier records and citations locally. For an append, only new visible evidence goes to Codex, together with the prior session overview, the task titles needed to route new requests and the relevant task, stage or worker summaries. An older task can resume, and a late worker report can update an earlier stage. Unaffected summaries, stage boundaries and references are reused. Routine log entries can advance coverage without a model call.
+
+An unfinished stage pass is completed before processing new events. A task with a single group stays flat. Revised overviews, tasks and stages keep up to 24 citations each, preserving the first reference and the most recent evidence. The original events remain available in the timeline. If an incremental response fails validation, the saved review stays intact and later events remain visible in **New activity**.
+
+The CLI reports `mode: incremental`. The `increment` object lists processed events, updated and created task numbers, and counts of reused tasks and stages. The separate `new_events` count covers activity beyond that run. Changing the review language or requesting `--refresh` triggers full generation. If previously reviewed evidence was edited or removed, the command stops so you can investigate before explicitly rebuilding.
+
+### Group a session by task
+
+To review a native Codex session by deliverable, run this command once from the checkout.
+
+```sh
+ctx semantic-review '<main thread UUID>' --tasks
+```
+
+The command makes one explicit Codex call, which consumes model usage. It sends bounded excerpts of visible user messages, replies and worker reports. If a turn has no final report, the evidence can include a progress message or turn status. It excludes raw tool output and replaces standalone long token-like inputs with a placeholder.
+
+If the serialized evidence exceeds 110,000 characters, Contexts shortens long worker excerpts while keeping every turn and its references. If the evidence still exceeds the limit, the command stops before calling Codex. This character limit is separate from the model's token count.
+
+Open **Native log** and **Latest** in the viewer and refresh the session. The session summary appears above a list of tasks. Select a task in the outline or expand **Timeline** beneath its summary. The timeline interleaves the task's user inputs, main agent replies, subagent activity and tools. A task that resumes later includes its follow-ups and skips unrelated work in between. You can keep several tasks open. Use the role filters or search to find specific activity across tasks.
+
+Expand **subagents** for contribution summaries and **Work log** on an assignment or reply for the worker's steps. Select a numbered citation to open the original record. If one message has multiple source records, use **Related events** to inspect them.
+
+Each reviewed user input belongs to one task. The viewer groups worker turns using recorded dispatches and review citations where available. For incomplete records it falls back to timing. **New activity** at the end of the outline contains events beyond the review's coverage in each thread. Repeating the command generates a replacement review of the current session. Changes to reviewed evidence invalidate the old version. Browsing never triggers generation.
+
+### Split a long task into stages
+
+To let Codex decide which tasks benefit from an extra level of detail, run
+
+```sh
+ctx semantic-review '<main thread UUID>' --stages auto
+```
+
+This requires a task review. With eligible tasks, the command makes one Codex call to compare task titles, summaries and short conversation excerpts, then one call per newly selected task. Codex looks for distinct experiments or changes of direction. A single experiment with many tools, workers or retries can keep one timeline. Existing valid stages are preserved. New reviews are validated and saved together. The command lists the tasks it split, preserved and left flat.
+
+In the session outline, a stage count marks tasks with an extra level. Select one to compare the stage summaries. Other tasks open directly on their timeline. Browsing and expanding timelines do not call Codex.
+
+After generating a task review, choose the task number in the session outline. For example, to review the third task, run
+
+```sh
+ctx semantic-review '<main thread UUID>' --stages 3
+```
+
+This makes one additional Codex call for the selected task. The input contains excerpts of visible user messages, main agent updates, replies and worker reports. Tool output stays local. Codex groups consecutive rounds by goal, approach and findings. A long single turn can use user messages and progress updates as boundaries. The command needs at least two rounds with visible messages and a maximum of 110,000 serialized evidence characters.
+
+Refresh **Native log** → **Latest** and select the task to see its stages. Expand **Timeline** under any stage to inspect its events, or open several stages together. The start and end times span the first and last recorded activity. Worker counts include all distinct subagents with events in that stage. A numbered reference opens the original event. A stage link uses the first request and the stage's opening main event, so you can reopen that exact timeline.
+
+The stage review is stored separately. A changed task or mismatched citation hides its stages and leaves the regular task timeline available. Appending new events outside the reviewed task keeps its stages intact.
+
+### Review a single subagent turn
+
+In the parent session, select **Native log** and **Latest**. Pick the worker's thread ID or unique name and an event number from that worker's turn. For example, use the number on its reply. The assignment number on the parent thread belongs to a different journal.
+
+```sh
+ctx semantic-review '<main thread UUID>' --subagent '<worker UUID or name>' --turn 42
+```
+
+This command asks Codex to review a single closed turn. It selects visible assignment text, worker messages, command labels, exit codes and turn status. Add `--include-readme` to include recognized file-write basenames and bounded prose excerpts from literal, quoted `README.md` here-documents recorded in the commands. The command reads those excerpts from the archive without opening files in the original project. It excludes raw tool output, shell scripts and fenced code blocks. As with session reviews, selected evidence goes to the model through your signed-in Codex CLI. Browsing alone never starts generation.
+
+Refresh the session to see **Subagent review** on the assignment and reply. **Goal**, **Approach**, **Issues** and **Outcome** link each claim to its supporting events. Missing task text calls for an explicitly inferred goal. Review claims summarize the evidence available in that turn. They do not verify reported measurements. **Work log** still opens the underlying activity.
+
+The private archive stores these reviews in `.semantic/<main-thread-UUID>.subagents.json`. Each review covers the recorded assignments and the worker's visible events from turn start through turn end. A subsequent turn can have a separate review. Changing the reviewed records invalidates that review without discarding unrelated reviews.
 
 ### Present a curated snapshot
 
@@ -263,7 +428,7 @@ The viewer keeps the supplied text and phase times, then adds agent activity and
 ctx session-web '<main thread UUID>' --port 8765
 ```
 
-The timeline includes the main thread and all its descendants. Each lane counts only that thread's visible activity. Gaps represent elapsed wall time, including overnight pauses. Filter by phase or agent and select an event to see its text, time and ID.
+The standalone timeline interleaves visible activity from the main thread and its descendants. Use the outline to jump to a phase, filter by role or agent and select an event to see its text, time and ID.
 
 The standalone viewer also accepts `--story` and `--snapshot`.
 
@@ -278,7 +443,7 @@ Run the unit tests from the checkout with `python3 -m unittest discover -s tests
 The optional browser tests require Chrome, Node.js and `playwright-core`. They use temporary archives and mock responses to exercise navigation, filters, pagination, refresh, event links, semantic reviews and narrow screens without calling a model.
 
 ```sh
-node --test tests/viewer_browser.cjs tests/semantic_browser.cjs
+node --test tests/viewer_browser.cjs tests/semantic_browser.cjs tests/worklog_browser.cjs tests/tasks_browser.cjs
 ```
 
 For an offline packaging check, install `build`, `setuptools>=61` and `wheel` in a development environment and run `python3 -I tests/package_smoke.py`. It builds a source distribution and wheel in a temporary directory, checks their contents and tests the installed CLI and web assets in a fresh virtual environment.

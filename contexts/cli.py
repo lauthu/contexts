@@ -14,6 +14,10 @@ from .store import SessionStore
 from .views import render, search
 
 
+def stage_target(value):
+    return value if value == "auto" else int(value)
+
+
 def existing_directory(parent, name):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
         raise ValueError(f"Invalid identifier: {name!r}")
@@ -58,12 +62,17 @@ class StreamDisplay:
 
 
 def parser():
+    from . import daemon
     from .follow_codex import add_options
 
     p = argparse.ArgumentParser(prog="ctx", description="Record and read local agent sessions.")
     p.add_argument("--archive", "--root", dest="root", type=Path,
                    help="data directory for this command (overrides $CONTEXTS_ROOT and the active archive)")
     actions = p.add_subparsers(dest="action", required=True)
+    daemon.add_options(actions.add_parser("daemon", help="manage a local capture and sync worker"))
+    sync = actions.add_parser("sync", help="synchronize a segmented archive with origin/main")
+    sync.add_argument("--connect", action="store_true", help="bind this archive to origin and sync now")
+    sync.add_argument("--verify", action="store_true", help="revalidate every segment even if unchanged")
     archive = actions.add_parser("archive", help="create, select or inspect an independent data directory")
     commands = archive.add_subparsers(dest="operation", required=True)
     for name, help_text in (("init", "initialize or adopt a directory and make it the default"),
@@ -71,6 +80,8 @@ def parser():
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("path", type=Path)
     commands.add_parser("status", help="show the selected path, source and archive ID")
+    commands.add_parser("migrate", help="create a local segmented v2 Git commit, keeping live files")
+    commands.add_parser("restore", help="verify a v2 checkout and rebuild its local archive offline")
     commands.add_parser("path", help="print the selected directory for use in scripts")
     snapshot = commands.add_parser("snapshot", help="save Codex thread relationships for offline analysis")
     snapshot.add_argument("--codex-home", type=Path,
@@ -111,9 +122,24 @@ def parser():
     timeline = actions.add_parser("timeline", help="export a standalone offline HTML timeline")
     timeline.add_argument("context")
     timeline.add_argument("session")
+    workflow = actions.add_parser("review", help="review one archived Codex session and open its cited timelines")
+    workflow.add_argument("session", help="thread ID, unique title, local Viewer link, Codex link or current")
+    workflow.add_argument("--codex", default="codex", help="path to the Codex CLI executable")
+    workflow.add_argument("--port", type=int, default=8765, help="preferred loopback viewer port")
+    workflow.add_argument("--no-browser", action="store_true", help="return the verified URL without opening a tab")
+    mode = workflow.add_mutually_exclusive_group()
+    mode.add_argument("--open-only", action="store_true", help="open saved summaries without any Codex calls")
+    mode.add_argument("--refresh", action="store_true", help="regenerate the task review even when current")
     review = actions.add_parser("semantic-review", help="send visible session excerpts to Codex for a cited review")
     review.add_argument("session", help="native Codex root thread UUID")
     review.add_argument("--codex", default="codex", help="path to the Codex CLI executable")
+    review.add_argument("--tasks", action="store_true", help="group requests by task and summarize worker contributions")
+    review.add_argument("--stages", type=stage_target, metavar="TASK|auto",
+                        help="review stages by task number or let Codex select complex tasks")
+    review.add_argument("--subagent", help="review one worker by thread UUID or unique name")
+    review.add_argument("--turn", type=int, help="worker event number inside the requested turn")
+    review.add_argument("--include-readme", action="store_true",
+                        help="include recognized write basenames and excerpts of recorded README.md writes")
     web = actions.add_parser("session-web", help="open a local HTTP viewer for a Codex thread and its descendants")
     web.add_argument("session", help="native Codex root thread UUID")
     library = actions.add_parser("viewer", help="browse contexts and sessions in a local two-pane viewer")
@@ -129,6 +155,11 @@ def parser():
 
 
 def archive_command(args):
+    if args.operation in ("migrate", "restore"):
+        from .git_sync import migrate, restore
+        root = resolve_archive(args.root).root
+        print(json.dumps((migrate if args.operation == "migrate" else restore)(root)))
+        return 0
     if args.operation in ("init", "use"):
         if args.root is not None:
             raise ValueError("Specify the archive path after init or use, without --archive.")
@@ -154,6 +185,13 @@ def archive_command(args):
 
 
 def execute(args):
+    if args.action == "daemon":
+        from .daemon import daemon
+        return daemon(args)
+    if args.action == "sync":
+        from .git_sync import sync
+        print(json.dumps(sync(resolve_archive(args.root).root, connect=args.connect, verify=args.verify)))
+        return 0
     if args.action == "hook":
         if args.root is not None:
             raise ValueError("Hooks use the opted-in workspace or desktop settings. Omit --archive.")
@@ -173,9 +211,42 @@ def execute(args):
     writes = args.action in ("new", "import-codex", "import-claude")
     if not writes and archive.source != "default" and not root.is_dir():
         raise ValueError(f"Archive not found: {root}")
+    if args.action == "review":
+        from .review_session import review_session
+
+        def report_progress(message):
+            print(message, file=sys.stderr, flush=True)
+
+        report = review_session(root, args.session, codex=args.codex, port=args.port,
+                                open_browser=not args.no_browser, open_only=args.open_only, refresh=args.refresh,
+                                progress=report_progress)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
     if args.action == "semantic-review":
-        from .semantic_review import generate
-        report = generate(root, args.codex_home, args.session, args.codex)
+        worker_options = args.subagent is not None or args.turn is not None or args.include_readme
+        if args.stages is not None:
+            if args.tasks or worker_options:
+                raise ValueError("--stages cannot be combined with --tasks or single-worker review options")
+            if args.stages == "auto":
+                from .auto_stages import generate
+                report = generate(root, args.codex_home, args.session, args.codex)
+            else:
+                from .stage_review import generate
+                report = generate(root, args.codex_home, args.session, args.codex, args.stages)
+        elif args.tasks:
+            if worker_options:
+                raise ValueError("--tasks cannot be combined with single-worker review options")
+            from .task_review import generate
+            report = generate(root, args.codex_home, args.session, args.codex)
+        elif worker_options:
+            if not args.subagent or not args.turn or args.turn < 1:
+                raise ValueError("Select a worker with --subagent and a positive worker event number with --turn")
+            from .subagent_review import generate
+            report = generate(root, args.codex_home, args.session, args.codex, args.subagent, args.turn,
+                              include_readme=args.include_readme)
+        else:
+            from .semantic_review import generate
+            report = generate(root, args.codex_home, args.session, args.codex)
         print(json.dumps(report, ensure_ascii=False))
         return 0
     if args.action == "viewer":

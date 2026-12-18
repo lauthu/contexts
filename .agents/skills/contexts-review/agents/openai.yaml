@@ -1,0 +1,4 @@
+interface:
+  display_name: "Contexts Session Review"
+  short_description: "Review an archived Codex session in Contexts"
+  default_prompt: "Use $contexts-review to summarize this Codex session by task and open the cited timelines in the Viewer."

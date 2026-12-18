@@ -326,6 +326,7 @@ def _phase(rows, root, names, reason, uncertain):
     requests = _requests(root_rows)
     report = _reply(root_rows)
     clue = next((r for r in rows if r["ms"] == rows[0]["ms"] and r["text"]), rows[0])
+    title_label = None
     if reason == "goal" and requests:
         title = _topic(requests[0]["text"], report if len(requests) == 1 else None)
     else:
@@ -338,8 +339,9 @@ def _phase(rows, root, names, reason, uncertain):
             if workers:
                 title += " · " + _clip(", ".join(workers[:2]), 42)
         if (reason in ("progress", "resumed") and clue["kind"] in ("assistant", "user")
-                and clue["type"] != "assistant.delta"):
-            title += " · " + _clip(clue["text"], 34)
+                and clue["type"] != "assistant.delta" and clue["text"]):
+            # Keep generated labels out of navigation and preserve literal title text.
+            title_label, title = title, _clip(clue["text"], 34)
     agents = _roles(grouped, root, names, uncertain)
     parts, cited = [], []
     for request in _sample(requests, 2):
@@ -354,8 +356,11 @@ def _phase(rows, root, names, reason, uncertain):
         by = root if root_rows else rows[0]["session"]
         desc, cited = _work(grouped[by], uncertain)
         parts = [names[by] + " · " + desc]
-    return {"title": title, "start": rows[0]["at"], "text": "\n".join(parts),
-            "refs": _refs(cited), "agents": agents}
+    phase = {"title": title, "start": rows[0]["at"], "text": "\n".join(parts),
+             "refs": _refs(cited), "agents": agents}
+    if title_label:
+        phase["titleLabel"] = title_label
+    return phase
 
 
 def _ms(dt):

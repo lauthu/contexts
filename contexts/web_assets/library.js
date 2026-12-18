@@ -19,7 +19,7 @@ window.ContextsLibrary = (() => {
   const button=(cls,text,action)=>{const b=make('button',cls,text);b.type='button';b.onclick=action;return b;};
   const providers = {all:'All', codex:'Codex', claude:'Claude Code'};
   const C = {active:false, provider:'all', collapsed:new Set(), collapsedFamilies:new Set(),contexts:new Map(),children:new Map(),roots:[],expanded:new Set(),families:new Set(),
-    limit:36, activeTab:'',returnTab:'',selection:null,loadedKey:'',pendingKey:'',request:0,eventsRequest:0,directoryRequest:0,offset:0,
+    limit:36,selection:null,loadedKey:'',pendingKey:'',request:0,eventsRequest:0,directoryRequest:0,offset:0,
     pageSize:30,kind:'',agent:'',phase:'',eventsKey:'',model:null,search:'',modelController:null,eventController:null};
   let hooks;
   function nameOf(c) { const t=String(c?.title||'').trim();return t&&t!==c.id?t:'Untitled context · '+ellipsis(c?.id); }
@@ -58,17 +58,29 @@ window.ContextsLibrary = (() => {
   function readParams() {
     const p=params();if(C.model?.viewVersion)p.set('view',C.model.viewVersion);return p;
   }
-  const narrow = matchMedia('(max-width:800px)');
   function drawer(open) {
-    const wasOpen = document.body.classList.contains('drawer-open');
+    const pane=$('explorer'), wasOpen=!pane.hidden;
     document.body.classList.toggle('drawer-open',open);
     $('drawer-toggle').setAttribute('aria-expanded',String(open));
     $('drawer-backdrop').hidden=!open;
     $('top').inert=open;
-    document.querySelector('.library-header').inert=open;
-    document.querySelector('.brand').inert=open;
-    if(open) $('library-search').focus();
-    else if(wasOpen && narrow.matches) $('drawer-toggle').focus({preventScroll:true});
+    document.querySelector('.topbar').inert=open;
+    pane.hidden=!open;
+    if(open){
+      if(!wasOpen&&!C.search&&C.provider==='all')locate();
+      $('library-search').focus({preventScroll:true});
+    }else if(wasOpen)$('drawer-toggle').focus({preventScroll:true});
+  }
+  function trapDrawer(event) {
+    const pane=$('explorer');
+    const controls=[...pane.querySelectorAll('button:not(:disabled), input, [href], [tabindex="0"]')]
+      .filter(el=>el.getClientRects().length);
+    if(!controls.length)return;
+    const first=controls[0],last=controls.at(-1);
+    if(!pane.contains(document.activeElement) || document.activeElement===(event.shiftKey?first:last)){
+      event.preventDefault();
+      (event.shiftKey?last:first).focus();
+    }
   }
   function navigate(sel,hash='',replace=false) {
     drawer(false);
@@ -111,6 +123,7 @@ window.ContextsLibrary = (() => {
     buildTree();
   }
   function locate() {
+    if($('explorer').hidden)return;
     const current=$('context-tree').querySelector('.context-line.active');
     if(!current)return;
     const scroller=$('explorer-scroll'),box=scroller.getBoundingClientRect(),item=current.getBoundingClientRect();
@@ -119,6 +132,7 @@ window.ContextsLibrary = (() => {
   function expandSelection(c) {
     if(!c)return;
     C.expanded.add(c.id);
+    if(c.sessions.some(s=>s.role==='subagent'&&s.id===C.selection?.session))C.families.add(c.id);
     const seen=new Set([c.id]);
     while(c.parentContext&&C.contexts.has(c.parentContext)&&!seen.has(c.parentContext)){
       seen.add(c.parentContext);C.expanded.add(c.parentContext);C.families.add(c.parentContext);c=C.contexts.get(c.parentContext);
@@ -126,11 +140,12 @@ window.ContextsLibrary = (() => {
   }
   function buildTree() {
     const q=C.search.trim().toLocaleLowerCase(),matches=new Set(),ancestors=new Set();
+    const matchesQuery=values=>values.some(v=>v.toLocaleLowerCase().includes(q));
     const filtering=q||C.provider!=='all';
     if(filtering)for(const c of C.contexts.values()){
       if(C.provider!=='all' && provider(c)!==C.provider)continue;
       const names=[c.id,nameOf(c),c.name||'',...c.sessions.flatMap(s=>[s.id,s.title||'',sourceLabel(s)])];
-      if(q && !names.some(v=>v.toLocaleLowerCase().includes(q)))continue;
+      if(q && !matchesQuery(names))continue;
       matches.add(c.id);
       const seen=new Set([c.id]);
       let p=c.parentContext;
@@ -170,16 +185,20 @@ window.ContextsLibrary = (() => {
       });
       label.title=nameOf(c);label.append(make('span','tr-title',nameOf(c)));
       const children=C.children.get(c.id)||[];
+      const threads=c.sessions.filter(s=>s.role!=='subagent');
+      const workers=c.sessions.filter(s=>s.role==='subagent');
       const details=[providers[provider(c)], shortDate(c.activityAt)];
-      if(c.sessions.length!==1)details.push(counted(c.sessions.length,'session'));
-      if(children.length)details.push(counted(children.length,'subagent'));
-      const meta=make('small','tr-meta',details.filter(Boolean).join(' · '));meta.title=children.length?'Last activity including subagents':'Last activity';label.append(meta);
+      if(threads.length!==1)details.push(counted(threads.length,'session'));
+      if(children.length+workers.length)details.push(counted(children.length+workers.length,'subagent'));
+      const meta=make('small','tr-meta',details.filter(Boolean).join(' · '));
+      meta.title=children.length+workers.length?'Last activity including subagents':'Last activity';
+      label.append(meta);
       if(C.selection?.context===c.id)line.classList.add('active');
       line.append(caret,label);wrap.append(line);
       if(caret.getAttribute('aria-expanded')==='false')return wrap;
       const body=make('div','tree-body');
       if(!c.sessions.length)body.append(make('p','tree-empty','No sessions yet'));
-      for(const s of c.sessions){
+      function renderSession(s){
         const b=button('session-select','',()=>selectSession(c,s));
         b.title=sessionName(s,c)+' · '+s.id;
         if(C.selection?.context===c.id&&C.selection.session===s.id){b.classList.add('selected');b.setAttribute('aria-current','true');}
@@ -188,14 +207,19 @@ window.ContextsLibrary = (() => {
         b.append(make('span','',caption),make('small','',sourceLabel(s)));
         body.append(b);
       }
-      if(children.length){
-        const shown=children.filter(child=>visible(child)||matches.has(c.id));
-        if(shown.length){
-          const family=disclosure('children-toggle',c,C.families,C.collapsedFamilies,Boolean(q)&&ancestors.has(c.id),'Subagents ('+shown.length+')');
-          body.append(family);
-          if(family.getAttribute('aria-expanded')==='true'){
-            for(const child of shown)body.append(entry(child,new Set([...path,c.id])));
-          }
+      threads.forEach(renderSession);
+      // Both native child contexts and Claude subagent sessions are opt-in.
+      const found=q?workers.filter(s=>matchesQuery([s.id,s.title||'',sourceLabel(s)])):[];
+      const auto=Boolean(q)&&(ancestors.has(c.id)||Boolean(found.length));
+      const sessions=auto?found:workers;
+      const shown=auto?children.filter(visible):children;
+      const count=shown.length+sessions.length;
+      if(count){
+        const family=disclosure('children-toggle',c,C.families,C.collapsedFamilies,auto,'Subagents ('+count+')');
+        body.append(family);
+        if(family.getAttribute('aria-expanded')==='true'){
+          sessions.forEach(renderSession);
+          for(const child of shown)body.append(entry(child,new Set([...path,c.id])));
         }
       }
       wrap.append(body);return wrap;
@@ -213,8 +237,8 @@ window.ContextsLibrary = (() => {
   function loadCatalog(data){
     const label=$('archive-name');
     label.hidden=!data.archiveName;
-    label.textContent=data.archiveName||'';
-    label.title='Current archive · '+label.textContent;
+    label.textContent=data.archiveName?'Archive: '+data.archiveName:'';
+    label.title=label.textContent;
     C.defaultSelection=data.defaultSelection||null;C.featured=data.featured||null;C.contexts=new Map();C.children=new Map();
     for(const val of data.contexts||[])C.contexts.set(val.id,{...val,activityAt:val.updatedAt,sessions:Array.isArray(val.sessions)?val.sessions:[]});
     C.roots=[];
@@ -232,38 +256,76 @@ window.ContextsLibrary = (() => {
     C.roots.sort(recent);for(const children of C.children.values())children.sort(recent);
     if(!C.contexts.has(C.defaultSelection?.context)&&C.roots.length)C.defaultSelection={context:C.roots[0].id};
   }
+  function hideRecords() {
+    ++C.eventsRequest;
+    C.eventController?.abort();
+    C.eventsKey='';
+    C.focusList=false;
+    if($('event-records').open)$('event-records').close();
+    $('record-rows').replaceChildren();
+    pagination(0);
+  }
   function clearPanel() {
-    ++C.eventsRequest;C.eventController?.abort();hooks.cancelEvidence();C.activeTab='';
+    hooks.cancelEvidence();
+    hideRecords();
     $('page').hidden=true;$('context-overview').hidden=true;$('status').hidden=true;
-    $('event-records').hidden=true;$('record-rows').replaceChildren();$('record-pages').replaceChildren();$('record-bottom').replaceChildren();C.eventsKey='';C.model=null;
+    $('review-available').replaceChildren();
+    C.model=null;
   }
   function status(message,retry) {
     const n=$('status');n.replaceChildren(document.createTextNode(message));
     if(retry)n.append(button('retry','Retry',retry));n.hidden=false;
   }
+  function appendId(container,kind,value) {
+    const label=kind+' ID',action='Copy '+kind.toLowerCase()+' ID';
+    const code=make('code',kind.toLowerCase()+'-id');
+    // Keep the distinguishing suffix visible when the header is narrow.
+    code.append(make('span','',value.slice(0,-6)),value.slice(-6));
+    code.title=value;
+    const copy=button('copy-id','',async()=>{
+      try{
+        await navigator.clipboard.writeText(value);
+        notice(label+' copied');
+      }catch{window.prompt(action,value);}
+    });
+    copy.title=action;
+    copy.setAttribute('aria-label',action);
+    copy.append(hooks.icon('copy'));
+    container.append(make('span','',label),code,copy);
+  }
   function locationBar(c,s,sel) {
     const area=$('library-location');area.replaceChildren();area.hidden=false;
-    const top=$('location-top'),crumb=button('breadcrumbs',nameOf(c),()=>navigate({context:c.id}));
-    crumb.title='View context · '+nameOf(c);
-    const ids=make('details','id-details'),box=make('div','ids');
-    ids.append(make('summary','','IDs'),box);
-    box.append(make('div','','Context '+c.id));
-    if(s)box.append(make('div','','Session '+s.id));
-    top.replaceChildren(crumb,ids);
+    const ids=$('location-top');
+    ids.replaceChildren();
+    if(s)appendId(ids,'Session',s.id);
+    appendId(ids,'Context',c.id);
     if(!sel.source)return;
-    const tools=make('div','selection-tools'),view=make('div','view-actions'),group=make('div','source-group');group.append(make('span','group-name','Source'));
-    for(const k of listSources(s)){
-      const b=button('picker',sources[k],()=>{if(k!==sel.source)selectSession(c,s,k);});
-      b.setAttribute('aria-pressed',String(k===sel.source));group.append(b);
-    }tools.append(group);
-    if(featured(sel)){const edition=make('div','edition-group');edition.append(make('span','group-name','Version'));
-      for(const [k,title] of [['snapshot','Snapshot'],['latest','Latest']]){
-        const b=button('picker',title,()=>selectSession(c,s,sel.source,k));b.setAttribute('aria-pressed',String(k===sel.edition));edition.append(b);
-      }view.append(edition);
+    function chooser(id,label,choices,current,action){
+      const field=make('select');
+      field.id=id;
+      field.setAttribute('aria-label',label);
+      field.title=label;
+      for(const [value,text] of choices)field.add(new Option(text,value));
+      field.value=current;
+      field.onchange=()=>action(field.value);
+      area.append(field);
     }
-    if(sel.edition==='latest')view.append(button('quiet-btn','Refresh session',()=>route(true)));
-    if(view.childElementCount)tools.append(view);
-    area.append(tools);
+    const available=listSources(s);
+    if(available.length>1){
+      chooser('source-choice','Source',available.map(k=>[k,sources[k]]),sel.source,k=>selectSession(c,s,k));
+    }
+    if(featured(sel)){
+      chooser('edition-choice','Version',[['snapshot','Snapshot'],['latest','Latest']],sel.edition,
+        k=>selectSession(c,s,sel.source,k));
+    }
+    if(sel.edition==='latest'){
+      const refresh=button('quiet-btn','',()=>route(true));
+      refresh.id='refresh-session';
+      refresh.title='Refresh session';
+      refresh.setAttribute('aria-label',refresh.title);
+      refresh.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11a9 9 0 1 0-2.4 7.1M21 4v7h-7"/></svg>';
+      area.append(refresh);
+    }
   }
   function showGroup(c) {
     const panel=$('context-overview');panel.replaceChildren(make('h1','',nameOf(c)));
@@ -276,10 +338,10 @@ window.ContextsLibrary = (() => {
     panel.replaceChildren(make('h1','',sessionName(s,c)),make('p','','No events are available for this session yet.'));
     panel.hidden=false;
   }
-  const tabs={top:'Overview',semantic:'Semantic review',phases:'Phases',timeline:'Timeline',events:'Events'};
   function latestReviewLink() {
     const latest={...C.selection,edition:'latest'};
-    const link=make('a','review-link','View latest semantic review');
+    const link=make('a','review-link','Latest summary');
+    link.title='Open the latest summary and any matching semantic review';
     link.href='?'+params(latest)+'#semantic';
     link.append(make('span','',' →'));
     link.addEventListener('click',event=>{
@@ -289,72 +351,34 @@ window.ContextsLibrary = (() => {
     });
     return link;
   }
-  function selectedTab(){
-    const h=location.hash.slice(1);
-    if(h==='summary')return 'top';
-    if(h.startsWith('phase/'))return 'phases';
-    if(h.startsWith('semantic/'))return 'semantic';
-    if(h.startsWith('event/'))return history.state?.tab?.slice(1)||C.activeTab||C.returnTab||'events';
-    if(Object.hasOwn(tabs,h))return h;
-    return featured(C.selection)&&C.selection.edition==='snapshot'?'timeline':'top';
-  }
-  function showTabs() {
-    const story=C.model.story||{};
-    const hasStory=Boolean(story.phases?.length);
-    const nav=$('work-tabs');
-    if(!C.activeTab){
-      nav.replaceChildren();
-      nav.hidden=false;
-      if(C.selection.edition==='snapshot' && C.model.semanticAvailable){
-        $('library-location').querySelector('.view-actions').append(latestReviewLink());
-      }
-      for(const t of Object.keys(tabs)){
-        if(t==='phases'&&!hasStory)continue;
-        if(t==='semantic'&&!C.model.semantic)continue;
-        const b=button('view-tab',tabs[t],()=>changeView({},t));
-        b.dataset.tab=t;
-        nav.append(b);
-      }
+  function routeView() {
+    const records=$('event-records'), evidence=$('evidence');
+    const closing=records.open||evidence.open;
+    const hash=location.hash, query=new URLSearchParams(location.search);
+    const original=hash.startsWith('#event/');
+    const inspector=hash==='#events'||(original&&history.state?.tab==='#events')
+      ||(!hash&&['agent','phase','kind','page'].some(k=>query.has(k)));
+    if(!original&&evidence.open)hooks.openEvidence();
+    if(inspector){
+      readScope();
+      if(!records.open)records.showModal();
+      if(C.eventsKey!==eventsKey())loadEvents();
+    }else if(records.open)hideRecords();
+    if(original){
+      hooks.openEvidence();
+      return;
     }
-    let tab=selectedTab();
-    if(!Object.hasOwn(tabs,tab)||(tab==='phases'&&!hasStory))tab='top';
-    if(tab==='semantic'&&!C.model.semantic){
-      // A bare /#semantic can resolve to a featured, older snapshot.
+    // Keep the reader's position after a dialog closes, including the
+    // enclosing phase, expanded event groups and in-memory filters.
+    if(inspector||closing)return;
+    if(/^#semantic(?:\/|$)/.test(hash)&&!C.model.semantic){
       if(C.selection.edition==='snapshot'&&C.model.semanticAvailable){
-        navigate({...C.selection,edition:'latest'},location.hash,true);
+        navigate({...C.selection,edition:'latest'},hash,true);
         return;
       }
-      if(!C.activeTab)notice('This version has no semantic review. Showing the overview.');
-      tab='top';
+      notice('No matching semantic review for this version. Showing the activity summary.');
     }
-    const changed=tab!==C.activeTab;
-    C.activeTab=tab;
-    for(const b of nav.children){
-      if(b.dataset.tab===tab)b.setAttribute('aria-current','page');
-      else b.removeAttribute('aria-current');
-    }
-    $('timeline').hidden=tab!=='timeline';
-    $('phases').hidden=tab!=='phases' && !(tab==='top' && story.mode==='automatic' && hasStory);
-    $('summary').hidden=tab!=='top';$('event-records').hidden=tab!=='events';
-    $('semantic').hidden=tab!=='semantic';
-    const scopeChanged=readScope();
-    if(tab==='timeline'&&(changed||scopeChanged))hooks.drawChart();
-    if(tab==='phases'&&!$('evidence').open)hooks.scrollToPhase();
-    if(tab==='semantic'&&!$('evidence').open)hooks.showReviewLocation();
-    if(C.eventsKey!==eventsKey()){
-      if(tab==='events')loadEvents();
-      else if(C.eventsKey){
-        C.eventController?.abort();
-        C.eventsKey='';
-      }
-    }
-    if(tab==='top'&&!(story.summary||[]).length){
-      const box=$('summary-list');box.replaceChildren();
-      const s=C.selection,total=C.model.eventCount??0,container=make('div','panel library-empty');
-      container.append(make('h3','','Coverage'),make('p','story-text',sources[s.source]+' · '+counted(total,'visible event')));
-      const links=make('div','overview-links');links.append(button('quiet-btn','View events',()=>{location.hash='events';}),button('quiet-btn','View timeline',()=>{location.hash='timeline';}));
-      container.append(links);box.append(container);
-    }
+    hooks.routeTimeline();
   }
   function recordAuthor(id, agent) {
     if (id===C.model.root) return C.model.ownershipUncertain?'Archived events':'Main agent';
@@ -369,28 +393,38 @@ window.ContextsLibrary = (() => {
     $('record-agent').replaceChildren(new Option('All agents',''),...agents.map(a=>new Option(recordAuthor(a.id,a),a.id)));
   }
   // The URL describes what to show. Only API calls carry the temporary view token.
-  function viewURL(scope,tab) {
+  function viewURL(scope,hash=location.hash) {
     const u=new URL(location.href);
     u.search=params();
     for(const k of ['phase','agent','kind'])if(scope[k])u.searchParams.set(k,scope[k]);
     if(scope.offset)u.searchParams.set('page',String(1+scope.offset/C.pageSize));
-    if(tab)u.hash=tab;
+    u.hash=hash;
     return u;
   }
-  function changeView(changes,tab=C.activeTab) {
-    const scope={phase:C.phase,agent:C.agent,kind:C.kind,offset:C.offset,...changes};
-    const u=viewURL(scope,tab);
-    if(u.href===location.href)return;
-    const move=tab!==C.activeTab||scope.offset!==C.offset;
-    history.pushState(null,'',u);
-    route();
-    if(move&&$('work-tabs').getBoundingClientRect().top<=56){
-      $('work-tabs').scrollIntoView({block:'start'});
+  // The inspector owns one history entry. Filter and page changes update
+  // that entry, so Back (or Escape) returns directly to the timeline.
+  function openRecords({phase='',agent='',kind=''}={}) {
+    if(!C.model)return;
+    const url=viewURL({phase,agent,kind},'#events');
+    history.pushState({records:true},'',url);
+    routeView();
+  }
+  function closeRecords() {
+    if(history.state?.records){
+      history.back();
+      return;
     }
+    // A copied link may be the first page in this browser tab.
+    history.replaceState(null,'',viewURL({},'#timeline'));
+    hideRecords();
+  }
+  function changeView(changes) {
+    const scope={phase:C.phase,agent:C.agent,kind:C.kind,offset:C.offset,...changes};
+    history.replaceState(history.state,'',viewURL(scope,'#events'));
+    routeView();
   }
   function readScope() {
     const p=new URLSearchParams(location.search);
-    const previous=[C.phase,C.agent];
     let invalid=false;
     for(const k of ['phase','agent','kind']){
       const select=$('record-'+k),value=p.get(k)||'';
@@ -404,11 +438,9 @@ window.ContextsLibrary = (() => {
     const page=Number(p.get('page'));
     C.offset=!invalid&&Number.isInteger(page)&&page>0&&page<1e8?(page-1)*C.pageSize:0;
     $('clear-filters').disabled=!(C.phase||C.agent||C.kind);
-    hooks.setScope(C.phase,C.agent);
-    const url=viewURL(C);
+    const url=viewURL(C,location.hash||'#events');
     if(location.href!==url.href)history.replaceState(history.state,'',url);
     if(invalid)notice('Some filters are unavailable in this version and have been cleared.');
-    return C.phase!==previous[0]||C.agent!==previous[1];
   }
   function eventsKey(){return JSON.stringify([C.phase,C.agent,C.kind,C.offset]);}
   function pagination(total) {
@@ -449,6 +481,8 @@ window.ContextsLibrary = (() => {
     qs.set('clamp','1');
     for(const k of ['phase','kind','agent'])if(C[k])qs.set(k,C[k]);
     const list=$('record-rows');
+    $('event-records').scrollTop=0;
+    list.scrollTop=0;
     list.replaceChildren(make('p','empty','Loading events…'));
     pagination(0);
     $('records-count').textContent='';
@@ -486,7 +520,7 @@ window.ContextsLibrary = (() => {
         row.append(time,tag,body,make('span','event-seq','#'+e.seq));list.append(row);
       }
       if(!items.length)list.append(make('p','empty','No events match these filters.'));
-      if(C.focusList && C.activeTab==='events'){
+      if(C.focusList && $('event-records').open){
         C.focusList=false;
         list.querySelector('.event-row')?.focus({preventScroll:true});
       }
@@ -504,8 +538,7 @@ window.ContextsLibrary = (() => {
       history.replaceState(history.state,'',url);
     }
     if(!force&&C.pendingKey===k)return;
-    if(!force&&C.loadedKey===k&&C.model){showTabs();hooks.openEvidence();return;}
-    C.returnTab=force&&C.loadedKey===k?C.activeTab:'';
+    if(!force&&C.loadedKey===k&&C.model){routeView();return;}
     const n=++C.request;C.modelController?.abort();C.modelController=new AbortController();
     C.pendingKey=k;C.loadedKey='';C.selection=sel;clearPanel();
     if(!sel){C.pendingKey='';buildTree();$('location-top').replaceChildren();$('library-location').hidden=true;status('No sessions yet. Import your Codex or Claude Code history into this archive, then select Refresh.');return;}
@@ -519,17 +552,17 @@ window.ContextsLibrary = (() => {
       if(!res.ok)throw Error(String(res.status));const data=await res.json();if(n!==C.request)return;
       if(data.selection&&['context','session','source','edition'].some(f=>data.selection[f]&&data.selection[f]!==sel[f]))throw Error('The response does not match the selected session.');
       C.loadedKey=k;C.pendingKey='';
-      const hasPhases=(data.story?.phases||[]).some(p=>p.text&&String(p.text).trim());
       const featuredStory=data.featuredTimeline===true || data.story?.mode==='curated';
-      const fullReview=featuredStory || data.story?.mode==='automatic';
-      $('summary-title').textContent=fullReview?'Session summary':((data.agents||[]).length>1?'Main agent excerpts':'Session excerpts');
-      const normalizedData={...data,story:{...data.story,title:featuredStory?(data.story?.title||sessionName(s,c)):sessionName(s,c),
-        subtitle:featuredStory?data.story?.subtitle:((data.story?.subtitle&&data.story.subtitle!==data.root)?data.story.subtitle:''),
-        phases:hasPhases?data.story.phases:[]}};
-      C.model=normalizedData;
+      const story={...data.story,
+        title:featuredStory?(data.story?.title||sessionName(s,c)):sessionName(s,c),
+        subtitle:data.story?.subtitle&&data.story.subtitle!==data.root?data.story.subtitle:'',
+        phases:data.story?.phases||[]
+      };
+      C.model={...data,story};
       setupEvents();
-      hooks.draw(normalizedData);showTabs();hooks.openEvidence();
-      if(location.hash==='#summary')requestAnimationFrame(()=>$('summary').scrollIntoView());
+      if(sel.edition==='snapshot'&&data.semanticAvailable)$('review-available').append(latestReviewLink());
+      hooks.draw(C.model);
+      routeView();
     }catch(e){if(n!==C.request||e.name==='AbortError')return;C.pendingKey='';C.loadedKey='';C.model=null;status('Could not load the selected session.',()=>route(true));}
   }
   async function refreshCatalog() {
@@ -546,35 +579,39 @@ window.ContextsLibrary = (() => {
     clearTimeout(noticeTimer);
     noticeTimer=setTimeout(()=>{bar.hidden=true;},3000);
   }
+  const copied=new WeakSet();
   async function copyURL(b) {
     const href=location.href;
     try{
       await navigator.clipboard.writeText(href);
+      if(copied.has(b))return;
+      const contents=[...b.childNodes];
+      copied.add(b);
       b.textContent='Copied';
-      setTimeout(()=>{b.textContent='Copy link';},1500);
+      setTimeout(()=>{b.replaceChildren(...contents);copied.delete(b);},1500);
     }catch{window.prompt('Copy local session link',href);}
   }
   function setupDirectory() {
-    if(!/Mac|iPhone|iPad/.test(navigator.platform))document.querySelector('kbd').textContent='Ctrl K';
-    $('drawer-toggle').onclick=()=>drawer(!document.body.classList.contains('drawer-open'));
-    $('drawer-backdrop').onclick=()=>drawer(false);
-    narrow.addEventListener('change',()=>drawer(false));
+    if(!/Mac|iPhone|iPad/.test(navigator.platform)){
+      for(const key of document.querySelectorAll('#drawer-toggle kbd, .search-box kbd'))key.textContent='Ctrl K';
+    }
+    $('drawer-toggle').onclick=()=>drawer(true);
+    $('drawer-close').onclick=$('drawer-backdrop').onclick=()=>drawer(false);
+    $('explorer').setAttribute('role','dialog');
+    $('explorer').setAttribute('aria-modal','true');
     window.addEventListener('keydown',e=>{
-      if($('evidence').open)return;
-      if(e.key==='Escape'){
-        if(document.body.classList.contains('drawer-open'))drawer(false);
-        const details=document.querySelector('.id-details[open]');
-        if(details){details.open=false;details.querySelector('summary').focus();}
+      if($('evidence').open||$('event-records').open)return;
+      if(e.key==='Tab'&&!$('explorer').hidden)trapDrawer(e);
+      if(e.key==='Escape'&&!$('explorer').hidden){
+        e.preventDefault();
+        drawer(false);
+        return;
       }
       if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){
         e.preventDefault();
-        if(narrow.matches)drawer(true);
+        drawer(true);
         $('library-search').select();
       }
-    });
-    document.addEventListener('click',e=>{
-      const open=document.querySelector('.id-details[open]');
-      if(open&&!open.contains(e.target))open.open=false;
     });
     for(const [k,label] of Object.entries(providers)){
       const b=button('picker',label,()=>{C.provider=k;resetTree();});
@@ -606,9 +643,20 @@ window.ContextsLibrary = (() => {
     const res=await fetch('/api/library',{cache:'no-store'});
     if(res.status===404)return false;
     if(!res.ok)throw Error('The session list is unavailable.');const data=await res.json();
-    C.active=true;document.body.classList.add('library');$('explorer').hidden=false;
+    C.active=true;document.body.classList.add('library');$('explorer').hidden=true;
     document.querySelector('.library-header').hidden=false;$('drawer-toggle').hidden=false;
     setupDirectory();
+    const records=$('event-records');
+    $('close-records').onclick=closeRecords;
+    records.addEventListener('cancel',event=>{
+      event.preventDefault();
+      closeRecords();
+    });
+    records.addEventListener('click',event=>{
+      if(event.target!==records)return;
+      const box=records.getBoundingClientRect();
+      if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)closeRecords();
+    });
     for(const k of ['phase','kind','agent']){
       $('record-'+k).onchange=e=>changeView({[k]:e.target.value,offset:0});
     }
@@ -616,10 +664,8 @@ window.ContextsLibrary = (() => {
     loadCatalog(data);await route();return true;
   }
   return {init,route,get active(){return C.active;},get loaded(){return Boolean(C.model);},
-    setScope(phase,agent,tab){
-      changeView({phase,agent,offset:0,...(tab?{kind:''}:{})},tab);
-    },
+    openRecords,
     evidenceQuery(){return C.selection?.session?'?'+readParams().toString():'';},
     refresh(){return route(true);},
-    exitHash(){return '#'+(C.activeTab||'top');}};
+    exitHash(){return $('event-records').open?'#events':location.hash.startsWith('#event/')?'#timeline':location.hash||'#timeline';}};
 })();

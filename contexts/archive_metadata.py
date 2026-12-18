@@ -49,6 +49,11 @@ def _read(directory):
         if not _regular(info) or info.st_size > _MAX_BYTES:
             raise ValueError("invalid Codex metadata file")
         raw = stream.read(_MAX_BYTES + 1)
+    return validate(raw)
+
+
+def validate(raw):
+    """Validate a complete snapshot before replacing local thread metadata."""
     if len(raw) > _MAX_BYTES:
         raise ValueError("Codex metadata too large")
     doc = json.loads(raw)
