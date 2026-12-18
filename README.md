@@ -284,6 +284,8 @@ ctx daemon uninstall
 
 Only run one daemon per archive directory. Provide `--codex-home` when the source lives outside the default Codex directory. Claude Code archives imported with `ctx import-claude` participate in Git sync. Automatic discovery currently follows Codex.
 
+For a shared filesystem, verify that the mount supports cross-host advisory locks on regular files. The daemon and Git sync each hold a separate process lock. Use one scheduler job per shared archive. In `daemon status`, `host` identifies the reporting machine, `running` reflects the process lock, and `installed` refers to a launchd or systemd unit on the current machine. A daemon started through a cluster scheduler can be running with `installed: false`.
+
 If a local native log no longer extends its recorded journal, the daemon preserves the journal and writes a separate normalized snapshot to `.contexts-local/conflicts/<session-id>/<sha256>.jsonl`. These snapshots stay on that machine. The daemon reports them under `capture.quarantined` separately from successful checks, retries when either file changes, and continues syncing the canonical archive. `daemon once` returns a nonzero exit code while conflicts remain. Back up both histories before manual reconciliation. Replacing existing events may invalidate review references.
 
 ## Browse the archive

@@ -1,7 +1,6 @@
 """Git-only peer transport. Live journals never participate in a Git checkout."""
 
 from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import json
 import os
@@ -61,9 +60,10 @@ def _transaction(root, *, migrating=False):
     folder = _local(root)
     _prepare_root(folder)
     fd = os.open(folder, _DIRECTORY)
+    lock = None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = archive._process_lock(fd)
         except BlockingIOError:
             raise ValueError("Another archive sync is in progress") from None
         if _git(root, "symbolic-ref", "HEAD") != _BRANCH:
@@ -81,6 +81,8 @@ def _transaction(root, *, migrating=False):
             raise ValueError("Select an initialized archive")
         yield folder
     finally:
+        if lock is not None:
+            os.close(lock)
         os.close(fd)
 
 

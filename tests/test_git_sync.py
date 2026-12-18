@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,23 @@ class GitSyncTests(unittest.TestCase):
         for topic in ("desktop", "server", "topic"):
             self.assertEqual(SessionStore(self.a, topic, "s").events(), SessionStore(self.b, topic, "s").events())
         self.assertEqual(git(self.a, "rev-parse", "HEAD"), git(self.b, "rev-parse", "HEAD"))
+
+    def test_revalidation_only_stages_outbound_sessions(self):
+        self.peers()
+        record(self.a, "topic", "more")
+        git_sync.sync(self.a)
+        with patch("contexts.segments.shutil.copytree", side_effect=AssertionError("copied unchanged data")):
+            self.assertEqual(1, git_sync.sync(self.b, verify=True)["import"])
+            self.assertEqual(1, git_sync.sync(self.b, verify=True)["equal"])
+        self.assertEqual((self.b / self.log.relative_to(self.a)).read_bytes(), self.log.read_bytes())
+
+    def test_shared_lock_blocks_sync_even_when_directory_locks_are_local(self):
+        self.peers()
+        with (self.a / ".contexts-local" / ".process.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(ValueError, "sync is in progress"):
+                git_sync.sync(self.a)
+        self.assertFalse(git_sync.sync(self.a)["published"])
 
     def test_racing_push_after_receiving_an_updated_review(self):
         self.peers()

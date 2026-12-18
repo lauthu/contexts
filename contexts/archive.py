@@ -15,6 +15,32 @@ from .store import _DIRECTORY, _prepare_root, replace_text
 _MANIFEST = ".contexts.json"
 
 
+def _process_lock(directory, *, create=True):
+    """Keep the local directory lock and also lock a writable file across NFS hosts.
+
+    The caller owns both descriptors until the operation completes. A status
+    probe can inspect an older archive without creating any local state.
+    """
+    mode = fcntl.LOCK_EX | fcntl.LOCK_NB
+    fcntl.flock(directory, mode)
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(".process.lock", flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Invalid archive process lock")
+        fcntl.flock(fd, mode)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _xdg(name, fallback):
     path = Path(os.environ.get(name, ""))
     return path if path.is_absolute() else Path.home() / fallback

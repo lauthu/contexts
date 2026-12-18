@@ -1,5 +1,6 @@
 import argparse
 from contextlib import redirect_stdout
+import fcntl
 from hashlib import sha256
 from io import StringIO
 import json
@@ -117,6 +118,16 @@ class DaemonTests(unittest.TestCase):
         self.git.check_config.assert_not_called()
         self.git.sync.assert_not_called()
         self.assertNotIn("pid", self.invoke("status"))
+
+    def test_status_observes_remote_file_lock_without_a_local_directory_lock(self):
+        report = self.invoke("once", "--no-sync")
+        self.assertTrue(report["host"])
+        with (daemon._local(self.archive) / ".process.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(self.invoke("status")["running"])
+            with self.assertRaisesRegex(ValueError, "already running"):
+                self.invoke("once", "--no-sync")
+        self.assertFalse(self.invoke("status")["running"])
 
     def test_refuse_bad_config_archive_or_state(self):
         for option in ("--interval", "--sync-interval"):

@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
-import fcntl
 from hashlib import sha256
 import json
 import math
@@ -11,11 +10,12 @@ import os
 from pathlib import Path
 import plistlib
 import signal
+import socket
 import subprocess
 import sys
 import time
 
-from .archive import _read, _write, _xdg, resolve_archive
+from .archive import _process_lock, _read, _write, _xdg, resolve_archive
 from .follow_codex import FollowService, _roots
 from .import_store import _temporary
 from .portable import locked
@@ -57,9 +57,10 @@ def _instance(archive, *, create):
         if path.is_symlink():
             raise ValueError("Daemon state cannot be a symbolic link")
     directory = os.open(local, _DIRECTORY)
+    lock = None
     try:
         try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = _process_lock(directory, create=create)
         except BlockingIOError:
             if create:
                 raise ValueError("A daemon is already running for this archive") from None
@@ -67,6 +68,8 @@ def _instance(archive, *, create):
         else:
             yield directory
     finally:
+        if lock is not None:
+            os.close(lock)
         os.close(directory)
 
 
@@ -122,7 +125,7 @@ class _Capture(FollowService):
         self.next_sync = 0
         self.next_report = 0
         self.sync_status = {"state": "disabled" if args.no_sync else "waiting", "failures": 0}
-        self.report_data = dict(pid=os.getpid(), started_at=_now(), interval=args.interval,
+        self.report_data = dict(pid=os.getpid(), host=socket.gethostname(), started_at=_now(), interval=args.interval,
                                 sync_interval=args.sync_interval, sync=self.sync_status)
 
     def publish(self):

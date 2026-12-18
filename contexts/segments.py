@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 
 from .import_store import _staging_lock, _temporary
@@ -198,7 +199,7 @@ def _publish(directory, stream, old, new):
     os.fsync(directory)
 
 
-def reconcile(live: Path, portable: Path, *, export=True, verify=False) -> dict:
+def reconcile(live: Path, portable: Path, *, export=True, verify=False, stage=None) -> dict:
     """Extend the shorter exact prefix, preserving every original journal byte.
 
     The caller validates ancestors and serializes access to the private Git
@@ -232,7 +233,13 @@ def reconcile(live: Path, portable: Path, *, export=True, verify=False) -> dict:
                 elif not export:
                     direction = "ahead"
                 else:
-                    if directory is None:
+                    # A cache miss (for example, a different NFS device number)
+                    # requires verification. Only outbound changes need staging.
+                    if stage is not None:
+                        if old is not None:
+                            shutil.copytree(portable, stage)
+                        directory = _directory(stack, Path(stage), True)
+                    elif directory is None:
                         directory = _directory(stack, Path(portable), True)
                     _publish(directory, stream, old, result)
                     direction = "export"

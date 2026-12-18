@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 
 from . import archive_metadata, segments
@@ -260,13 +259,9 @@ def reconcile(root, output=None, *, verify=False, migrate=False):
                 current["sessions"][name] = stamp
                 counts["cached"] += 1
                 continue
-        target = events
-        if output is not None and (cid, sid) in live:
-            target = output / rel
-            if both:
-                shutil.copytree(events, target)
         try:
-            result = segments.reconcile(local, target, export=output is not None, verify=verify)
+            result = segments.reconcile(local, events, export=output is not None, verify=verify,
+                                        stage=output / rel if output is not None else None)
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
         action = result["direction"]
