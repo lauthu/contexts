@@ -25,8 +25,10 @@ window.ContextsLibrary = (() => {
   function nameOf(c) { const t=String(c?.title||'').trim();return t&&t!==c.id?t:'Untitled context · '+ellipsis(c?.id); }
   function sessionName(s,c) { const t=String(s?.title||'').trim();return (t&&t!==s.id?t:(c.sessions.length===1?nameOf(c):'Session '+ellipsis(s.id))); }
   function listSources(s){return [...new Set((s?.sources||[]).filter(k=>Object.hasOwn(sources,k)))];}
-  function sourceLabel(s){
-    const label=listSources(s).map(k=>sources[k]).join(' / ')||'No events';
+  function sourceLabel(s,forSearch=false){
+    const available=listSources(s);
+    const label=available.filter(k=>forSearch||k!=='hook'||!available.includes('native'))
+      .map(k=>sources[k]).join(' / ')||'No events';
     if(s.role==='main')return label+' · Main session';
     return s.role==='subagent'?label+' · Subagent':label;
   }
@@ -144,7 +146,7 @@ window.ContextsLibrary = (() => {
     const filtering=q||C.provider!=='all';
     if(filtering)for(const c of C.contexts.values()){
       if(C.provider!=='all' && provider(c)!==C.provider)continue;
-      const names=[c.id,nameOf(c),c.name||'',...c.sessions.flatMap(s=>[s.id,s.title||'',sourceLabel(s)])];
+      const names=[c.id,nameOf(c),c.name||'',...c.sessions.flatMap(s=>[s.id,s.title||'',sourceLabel(s,true)])];
       if(q && !matchesQuery(names))continue;
       matches.add(c.id);
       const seen=new Set([c.id]);
@@ -209,7 +211,7 @@ window.ContextsLibrary = (() => {
       }
       threads.forEach(renderSession);
       // Both native child contexts and Claude subagent sessions are opt-in.
-      const found=q?workers.filter(s=>matchesQuery([s.id,s.title||'',sourceLabel(s)])):[];
+      const found=q?workers.filter(s=>matchesQuery([s.id,s.title||'',sourceLabel(s,true)])):[];
       const auto=Boolean(q)&&(ancestors.has(c.id)||Boolean(found.length));
       const sessions=auto?found:workers;
       const shown=auto?children.filter(visible):children;
@@ -293,6 +295,30 @@ window.ContextsLibrary = (() => {
     copy.append(hooks.icon('copy'));
     container.append(make('span','',label),code,copy);
   }
+  function dataSources(c,s,sel) {
+    const menu=make('details','data-sources');
+    const toggle=make('summary','quiet-btn');
+    toggle.append(hooks.icon('layers'),'Data sources',hooks.icon('chevron'));
+    const panel=make('div','source-options');
+    for(const [source,description] of [
+      ['native','Session history recorded by Codex'],
+      ['hook','Events captured by the plugin']
+    ]){
+      const choice=button('source-option','',()=>{
+        menu.open=false;
+        if(sel.source!==source)selectSession(c,s,source);
+        // The header is rebuilt synchronously when the recording changes.
+        $('library-location').querySelector('.data-sources summary')?.focus({preventScroll:true});
+      });
+      choice.setAttribute('aria-pressed',String(sel.source===source));
+      choice.setAttribute('aria-label',sources[source]);
+      choice.append(make('strong','',sources[source]),make('small','',description));
+      if(sel.source===source)choice.append(hooks.icon('check'));
+      panel.append(choice);
+    }
+    menu.append(toggle,panel);
+    return menu;
+  }
   function locationBar(c,s,sel) {
     const area=$('library-location');area.replaceChildren();area.hidden=false;
     const ids=$('location-top');
@@ -311,7 +337,9 @@ window.ContextsLibrary = (() => {
       area.append(field);
     }
     const available=listSources(s);
-    if(available.length>1){
+    if(available.includes('native')&&available.includes('hook')){
+      area.append(dataSources(c,s,sel));
+    }else if(available.length>1){
       chooser('source-choice','Source',available.map(k=>[k,sources[k]]),sel.source,k=>selectSession(c,s,k));
     }
     if(featured(sel)){
@@ -558,7 +586,7 @@ window.ContextsLibrary = (() => {
         subtitle:data.story?.subtitle&&data.story.subtitle!==data.root?data.story.subtitle:'',
         phases:data.story?.phases||[]
       };
-      C.model={...data,story};
+      C.model={...data,story,source:sel.source};
       setupEvents();
       if(sel.edition==='snapshot'&&data.semanticAvailable)$('review-available').append(latestReviewLink());
       hooks.draw(C.model);
@@ -599,8 +627,23 @@ window.ContextsLibrary = (() => {
     $('drawer-close').onclick=$('drawer-backdrop').onclick=()=>drawer(false);
     $('explorer').setAttribute('role','dialog');
     $('explorer').setAttribute('aria-modal','true');
+    function dismissSources(event){
+      const menu=document.querySelector('.data-sources[open]');
+      if(menu&&!menu.contains(event.target))menu.open=false;
+    }
+    document.addEventListener('click',dismissSources);
+    document.addEventListener('focusin',dismissSources);
     window.addEventListener('keydown',e=>{
       if($('evidence').open||$('event-records').open)return;
+      if(e.key==='Escape'){
+        const menu=document.querySelector('.data-sources[open]');
+        if(menu){
+          e.preventDefault();
+          menu.open=false;
+          menu.querySelector('summary').focus();
+          return;
+        }
+      }
       if(e.key==='Tab'&&!$('explorer').hidden)trapDrawer(e);
       if(e.key==='Escape'&&!$('explorer').hidden){
         e.preventDefault();

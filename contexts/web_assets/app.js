@@ -63,6 +63,7 @@ function refs(parent, references, compactSession) {
 }
 
 const paths={
+  check:'m5 12 4 4L19 6',
   user:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M5 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1',
   main:'M10 4c0 6-2 8-8 9 6 1 8 3 8 9 1-6 3-8 9-9-6-1-8-3-9-9Zm8-2v6m-3-3h6',
   child:'M8 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm13 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm0 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM5.5 7.5V16a3 3 0 0 0 3 3H16M5.5 8a3 3 0 0 0 3 3H16',
@@ -197,6 +198,7 @@ function heading(data){
   if(library.active){
     log.id='open-records';log.title='Open the full event log';log.append(icon('jump'));
   }
+  if(data.source==='hook')el('metrics').append(node('span','recording-source','Plugin hooks'));
   el('metrics').append(node('span','timezone','Shanghai time'));
   const list=el('summary-list');list.replaceChildren();
   const categories=state.tasks?[]:story.summary||[];

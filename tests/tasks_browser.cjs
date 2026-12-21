@@ -163,7 +163,8 @@ test('tasks group requests across turns and link to the right worker and origina
   await page.fill('#find','Guide updated');
   await page.locator('.task-timeline .message.main[data-seq="6"]').waitFor();
   assert.equal(await page.locator('.task-timeline .message.main:visible').count(),1);
-  await page.selectOption('#source-choice','hook');
+  await page.getByText('Data sources',{exact:true}).click();
+  await page.getByRole('button',{name:'Plugin hooks'}).click();
   await page.waitForSelector('#timeline .message.user[data-seq="9"]');
   assert.equal(await sections.count(),0);
   assert.equal(await page.locator('button.task-toggle').count(),0);

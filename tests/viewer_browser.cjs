@@ -20,8 +20,8 @@ function fixture(base) {
     [child]: {role:'subagent', parent:root},
     ['recall-' + root]: {role:'recall', parent:null}
   };
-  function journal(id, entries) {
-    const dest = path.join(dir, 'sessions', id);
+  function journal(id, entries, context=dir) {
+    const dest = path.join(context, 'sessions', id);
     fs.mkdirSync(dest, {recursive:true});
     const lines = entries.map(([kind,value,ms],i) => JSON.stringify({
       kind, seq:i+1, event_id:id+'-'+i, payload:typeof value==='string'?{text:value}:value,
@@ -41,9 +41,16 @@ function fixture(base) {
   journal(child, notes);
   journal('recall-' + root, [['user.message','Input only']]);
   fs.writeFileSync(path.join(dir,'.claude-tree.json'), JSON.stringify({version:1, root, sessions}));
+  const mixed=path.join(base,'codex-'+dual);
+  journal(dual,[['user.message','Native request']],mixed);
+  journal('hook-'+dual,[['user.message','Callback request']],mixed);
+  journal('hook-'+hookOnly,[['user.message','Only callbacks']],path.join(base,'codex-'+hookOnly));
 }
 
-test('chronological session, role filters, directory and original event history', {timeout:45000}, async t=>{
+const dual='00000000-0000-0000-0000-000000000002';
+const hookOnly='00000000-0000-0000-0000-000000000003';
+
+async function openViewer(t){
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'contexts-ui-'));
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
   fixture(temp);
@@ -63,6 +70,64 @@ test('chronological session, role filters, directory and original event history'
   t.after(()=>browser.close());
   const page=await browser.newPage();
   page.setDefaultTimeout(6000);
+  return {page,url,temp};
+}
+
+test('Codex defaults to native and keeps alternate recordings under Data sources',async t=>{
+  const {page,url}=await openViewer(t);
+  const link=id=>url+'?context=codex-'+id+'&session='+id;
+  const toggle=page.getByText('Data sources',{exact:true});
+  const hook=page.getByRole('button',{name:'Plugin hooks',exact:true});
+  const native=page.getByRole('button',{name:'Native log',exact:true});
+  const text=page.locator('#timeline .message.user .prose').first();
+  await page.goto(link(dual));
+  await text.waitFor();
+  assert.equal(await text.innerText(),'Native request');
+  assert.equal(await page.locator('#source-choice').count(),0);
+  assert.ok(!await hook.isVisible());
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await native.getAttribute('aria-pressed'),'true');
+  await page.keyboard.press('Escape');
+  assert.ok(!await hook.isVisible());
+  assert.ok(await toggle.evaluate(el=>el===document.activeElement));
+  await toggle.click();
+  await page.click('#title');
+  assert.ok(!await hook.isVisible());
+  await toggle.click();
+  await hook.click();
+  await page.waitForSelector('.recording-source');
+  assert.equal(await text.innerText(),'Callback request');
+  const saved=page.url();
+  assert.equal(new URL(saved).searchParams.get('source'),'hook');
+  await page.goBack();
+  await text.waitFor();
+  assert.equal(await text.innerText(),'Native request');
+  await page.goto(saved);
+  await page.waitForSelector('.recording-source');
+  assert.equal(await text.innerText(),'Callback request');
+  await toggle.click();
+  assert.equal(await hook.getAttribute('aria-pressed'),'true');
+  await native.click();
+  await text.waitFor();
+  assert.equal(await text.innerText(),'Native request');
+  await page.click('#drawer-toggle');
+  await page.fill('#library-search','Plugin hooks');
+  assert.equal(await page.locator('.session-select').count(),2);
+  assert.equal(await page.locator('.session-select.selected small').innerText(),'Native log');
+  await page.locator('.session-select:not(.selected)').click();
+  await text.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('session'),hookOnly);
+  assert.equal(await text.innerText(),'Only callbacks');
+  assert.equal(await toggle.count(),0);
+  assert.equal(await page.locator('#source-choice').count(),0);
+  await page.goto(link(hookOnly));
+  await text.waitFor();
+  assert.equal(await text.innerText(),'Only callbacks');
+});
+
+test('chronological session, role filters, directory and original event history', {timeout:45000}, async t=>{
+  const {page,url,temp}=await openViewer(t);
   await page.addInitScript(()=>{
     Object.defineProperty(navigator,'clipboard',{value:{
       async writeText(text){window.copiedText=text;}

@@ -296,7 +296,9 @@ ctx viewer --port 8765
 
 Open the address printed in the terminal. The page and its API listen only on the local loopback interface. All web assets are local.
 
-**Find a session.** Select **Sessions** or press **⌘ K** or **Ctrl K**. Search by title, ID or subagent name, filter by client, then expand a context to choose a session. **Locate** clears filters and finds the current session. Switch sources and versions in the top bar.
+**Find a session.** Select **Sessions** or press **⌘ K** or **Ctrl K**. Search by title, ID or subagent name, filter by client, then expand a context to choose a session. **Locate** clears filters and finds the current session.
+
+**Choose a recording.** Codex sessions open the **Native log** by default. If a session also has plugin events, open **Data sources** in the top bar to switch to **Plugin hooks**. Sessions recorded only by hooks open directly. Links to a specific recording keep that source and its event references. Claude Code sessions keep their log and input history selector.
 
 **Follow the timeline.** Read from top to bottom. The left outline highlights the current phase as you scroll. Select a dot or title to jump to that phase, or use the phase selector on narrow screens. Times use Asia/Shanghai. User inputs are blue, main agent messages are teal and subagent work is purple. Expand a group of tool or session events to inspect individual log entries in order.
 
@@ -320,7 +322,7 @@ For a recorded native Codex session, choose a paused or finished main thread and
 ctx semantic-review '<main thread UUID>'
 ```
 
-Open the session in the viewer, select **Native log** and **Latest**, then open **Session summary**. If the page was already open, select **Refresh session**. From a curated snapshot, use **Latest summary**. When a review matches the current recording, each **Phase review** shows goal changes, key decisions, failed attempts and conclusions with citations. When the recording changes, the viewer falls back to its automatic review until you generate a new matching review.
+Open the session's native log in the viewer. If the version selector appears, choose **Latest**. Open **Session summary**. If the page was already open, select **Refresh session**. From a curated snapshot, use **Latest summary**. When a review matches the current recording, each **Phase review** shows goal changes, key decisions, failed attempts and conclusions with citations. When the recording changes, the viewer falls back to its automatic review until you generate a new matching review.
 
 **Data sent to the model.** Browsing and automatic reviews run locally. The explicit `semantic-review` command sends selected visible message excerpts from the main thread and subagents to the model through your signed-in Codex CLI. This may incur usage charges. Choose an executable with `--codex` and a location for native thread metadata with `--codex-home`. The CLI runs in a temporary directory in ephemeral, read-only mode. It ignores user configuration and uses the current process environment and existing credentials.
 
@@ -372,7 +374,7 @@ The command makes one explicit Codex call, which consumes model usage. It sends 
 
 If the serialized evidence exceeds 110,000 characters, Contexts shortens long worker excerpts while keeping every turn and its references. If the evidence still exceeds the limit, the command stops before calling Codex. This character limit is separate from the model's token count.
 
-Open **Native log** and **Latest** in the viewer and refresh the session. The session summary appears above a list of tasks. Select a task in the outline or expand **Timeline** beneath its summary. The timeline interleaves the task's user inputs, main agent replies, subagent activity and tools. A task that resumes later includes its follow-ups and skips unrelated work in between. You can keep several tasks open. Use the role filters or search to find specific activity across tasks.
+Open the latest native recording in the viewer and refresh the session. The session summary appears above a list of tasks. Select a task in the outline or expand **Timeline** beneath its summary. The timeline interleaves the task's user inputs, main agent replies, subagent activity and tools. A task that resumes later includes its follow-ups and skips unrelated work in between. You can keep several tasks open. Use the role filters or search to find specific activity across tasks.
 
 Expand **subagents** for contribution summaries and **Work log** on an assignment or reply for the worker's steps. Select a numbered citation to open the original record. If one message has multiple source records, use **Related events** to inspect them.
 
@@ -398,13 +400,13 @@ ctx semantic-review '<main thread UUID>' --stages 3
 
 This makes one additional Codex call for the selected task. The input contains excerpts of visible user messages, main agent updates, replies and worker reports. Tool output stays local. Codex groups consecutive rounds by goal, approach and findings. A long single turn can use user messages and progress updates as boundaries. The command needs at least two rounds with visible messages and a maximum of 110,000 serialized evidence characters.
 
-Refresh **Native log** → **Latest** and select the task to see its stages. Expand **Timeline** under any stage to inspect its events, or open several stages together. The start and end times span the first and last recorded activity. Worker counts include all distinct subagents with events in that stage. A numbered reference opens the original event. A stage link uses the first request and the stage's opening main event, so you can reopen that exact timeline.
+Refresh the latest native recording and select the task to see its stages. Expand **Timeline** under any stage to inspect its events, or open several stages together. The start and end times span the first and last recorded activity. Worker counts include all distinct subagents with events in that stage. A numbered reference opens the original event. A stage link uses the first request and the stage's opening main event, so you can reopen that exact timeline.
 
 The stage review is stored separately. A changed task or mismatched citation hides its stages and leaves the regular task timeline available. Appending new events outside the reviewed task keeps its stages intact.
 
 ### Review a single subagent turn
 
-In the parent session, select **Native log** and **Latest**. Pick the worker's thread ID or unique name and an event number from that worker's turn. For example, use the number on its reply. The assignment number on the parent thread belongs to a different journal.
+Open the parent session's latest native recording. Pick the worker's thread ID or unique name and an event number from that worker's turn. For example, use the number on its reply. The assignment number on the parent thread belongs to a different journal.
 
 ```sh
 ctx semantic-review '<main thread UUID>' --subagent '<worker UUID or name>' --turn 42

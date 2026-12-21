@@ -153,9 +153,15 @@ test('inline reviews, phase links and version-scoped evidence on one timeline',a
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),375);
   await page.setViewportSize({width:320,height:780});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
-  await page.selectOption('#source-choice','hook');
+  await page.getByText('Data sources',{exact:true}).click();
+  const panel=page.locator('.source-options');
+  assert.ok(await panel.isVisible());
+  const box=await panel.boundingBox();
+  assert.ok(box.x>=0&&box.x+box.width<=320);
+  await panel.getByRole('button',{name:'Plugin hooks'}).click();
   await page.waitForSelector('#timeline .flow-phase');
   assert.equal(new URL(page.url()).searchParams.get('source'),'hook');
+  assert.equal(await page.locator('#edition-choice').count(),0);
   assert.equal(await phases.first().locator('h3').innerText(),stages[0].title);
   assert.equal(await page.locator('.overview-claim, .review-link, .claims').count(),0);
 
