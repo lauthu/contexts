@@ -262,7 +262,7 @@ The root `.contexts.json` keeps its existing ID and local reader contract. `port
 | `threads/<thread>/review/` | Saved session, task, stage and subagent reviews and incremental workflow receipt |
 | `featured.json` | Optional curated snapshot and story |
 
-Segments target 4 MiB. A single event can occupy a standalone segment up to 64 MiB. Only the last segment may grow. Each manifest records inclusive event ranges, sizes and SHA-256 digests for segments and the whole journal. The live paths above remain available for plugins, evidence links and the viewer. Reading Markdown and indexes can be rebuilt locally. The local checkpoint, locks, credentials and service state stay out of Git. Manual semantic reviews still require an explicit command.
+Segments target 4 MiB. A single event can occupy a standalone segment up to 64 MiB. Only the last segment may grow. Each manifest records inclusive event ranges, sizes and SHA-256 digests for segments and the whole journal. The live paths above remain available for plugins, evidence links and the viewer. Reading Markdown and indexes can be rebuilt locally. The local checkpoint, locks, credentials and service state stay out of Git. AI reviews require an explicit command or confirmation in the Viewer.
 
 ### Sync and recovery
 
@@ -314,6 +314,18 @@ Open the address printed in the terminal. The page and its API listen only on th
 
 **Refresh a running session.** Use **Refresh session** in the top bar for new activity and **Refresh** in **Sessions** to discover sessions. A **Latest** link reopens the current version, so event positions can shift. While a page is open, the viewer uses a consistent version for events and details. It checks content when reopening an event and asks you to refresh if the version expires or the record changes.
 
+### Review a session in the Viewer
+
+Open a Codex main session under **Native log** → **Latest**. The outline shows **Timeline** with automatic phases until a task review is available. Select **Generate AI review** above the outline, or above the session on narrow screens. Check the session and summary language in the dialog before confirming.
+
+This runs the same workflow as `ctx review`. The Viewer needs a signed-in `codex` on its PATH. Codex receives selected excerpts from the session and its subagents. Task grouping, stage selection and individual stages can each consume model usage. Browsing, refreshing and canceling the confirmation do not call a model.
+
+Keep the Viewer server running. You can switch sessions or reload the page while Codex works. The Viewer tracks progress for each session and opens **Tasks** when the review finishes. Expand a task or stage to see its timeline and follow numbered citations to original events.
+
+**Find user follow-ups.** The blue `+N` in the outline counts user inputs after the opening request for that task. A flag marks tasks with a **Mid-turn** input, a follow-up sent during the same recorded turn as an earlier request in that task. Select **Follow-ups** beside a task title to preview the messages, then select one to jump to its position in the timeline. Subagent messages and unreviewed events are excluded. These markers also work on saved reviews without another model call.
+
+**AI reviewed** shows coverage or the number of new events. Confirm **Update review** to process new activity or finish a partial review. An unchanged, completed review is reused. If generation fails, refresh the session to see any verified summaries already saved. The Viewer never retries a model call automatically. If saved evidence no longer matches, inspect the archive before explicitly rebuilding with `ctx review --refresh '<thread UUID>'`.
+
 ### Generate a semantic review with Codex
 
 For a recorded native Codex session, choose a paused or finished main thread and run the following command.
@@ -349,6 +361,8 @@ ctx review --open-only '<thread UUID>'     # Open the saved review without model
 You can also paste a Codex thread link or a local Viewer session URL. Contexts uses only the thread identity from a link. It looks in the selected archive and opens **Native log** → **Latest**. Ambiguous titles return a list of candidates before any model call.
 
 One run summarizes the session, groups requests by objective, summarizes each task and its subagents, and asks Codex which tasks benefit from stages. It verifies citations against the archived events, starts or reuses a local Viewer for that archive and opens the task outline. Use `--no-browser` to get the verified link without opening a tab.
+
+New or revised task summaries cover the goal, key decision, result and remaining gaps. When the evidence supports it, task and stage summaries include one to three figures with units, scope and a baseline for comparisons. Long final replies contribute excerpts from both ends to preserve results and caveats. Middle details may be omitted. Follow the citations to check the underlying report.
 
 Generation uses the signed-in Codex CLI and the archive's review language. It sends the visible excerpts described below and can consume model usage for task grouping, stage selection and each selected task. An unchanged completed run reuses its summaries, including decisions to keep tasks flat. The small `.semantic/<thread UUID>.workflow.json` file records the language and a digest of the validated review. A saved task review without this record may still need stage selection. Use `--refresh` to regenerate task summaries. If stage generation stops, the saved task review remains available.
 

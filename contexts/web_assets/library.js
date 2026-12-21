@@ -268,11 +268,100 @@ window.ContextsLibrary = (() => {
     pagination(0);
   }
   function clearPanel() {
+    clearTimeout(C.reviewTimer);
+    $('review-panel').hidden=true;
+    if($('review-confirm').open)$('review-confirm').close();
     hooks.cancelEvidence();
     hideRecords();
     $('page').hidden=true;$('context-overview').hidden=true;$('status').hidden=true;
     $('review-available').replaceChildren();
     C.model=null;
+  }
+  function setupReview(model) {
+    const info=model.reviewAction;
+    if(!info)return;
+    const panel=$('review-panel'),action=$('review-action'),dialog=$('review-confirm');
+    const query=params().toString(),signal=C.modelController.signal;
+    const tasks=model.taskReview,language=info.language;
+    const labels={
+      unreviewed:[model.semantic?'No AI task review yet':'No AI review yet','Group related requests into tasks.'],
+      incomplete:['Partial AI review','Task summaries saved. Stage selection is pending.'],
+      current:['AI reviewed',counted(tasks?.eventCount||0,'event')+' covered'],
+      outdated:['AI reviewed',counted(tasks?.newEventCount||0,'new event')+' to review'],
+      language_changed:['Review language changed','Regenerate summaries in '+language+'.'],
+      invalid:['Review out of date','The saved evidence has changed. Inspect it before running ctx review --refresh.']
+    };
+    const verb=tasks?'Update review':'Generate AI review';
+    let watching=false;
+    function display(state,label,detail){
+      panel.dataset.state=state;
+      if($('review-label').textContent!==label)$('review-label').textContent=label;
+      if($('review-detail').textContent!==detail)$('review-detail').textContent=detail;
+      action.textContent=verb;
+      action.hidden=state==='running'||info.state==='invalid';
+      action.disabled=state==='running';
+      panel.hidden=false;
+    }
+    function prompt(){
+      $('review-question').textContent=verb+'?';
+      $('review-target').textContent=model.sessionTitle||model.story.title;
+      $('review-plan').textContent=(info.state==='language_changed'?'Regenerate the full review in '+language+'.':
+        tasks?'Check for new events and finish pending work in '+language+'. Reuse verified summaries where possible.':
+        'Group requests by goal and summarize tasks, stages and subagent work in '+language+'.')+
+        ' The original events stay in your archive.';
+      $('review-start').textContent=verb;
+      dialog.showModal();
+    }
+    async function completed(result){
+      history.replaceState(null,'',viewURL({},'#tasks'));
+      await route(true);
+      if(C.model?.taskReview&&params().toString()===query){
+        const mode=result?.mode;
+        if(mode==='reused')notice('Review is up to date. No model calls needed.');
+        else if(mode==='incremental')notice('Review updated · '+counted(result.increment.added_events,'new event'));
+        else notice('Review ready · '+counted(C.model.taskReview.tasks.length,'task'));
+      }
+    }
+    async function check(start=false){
+      try{
+        const res=await fetch((start?'/api/review?':'/api/review/status?')+query,{
+          cache:'no-store',signal,...(start?{method:'POST',headers:{'X-Contexts-Review':'confirm'}}:{})
+        });
+        if(!res.ok)throw Error();
+        const job=await res.json();
+        if(signal.aborted)return;
+        action.onclick=prompt;
+        if(job.status==='running'){
+          watching=true;
+          display('running','AI review in progress',job.message);
+          C.reviewTimer=setTimeout(()=>check(),1500);
+        }else if(job.status==='succeeded'&&watching){
+          if($('event-records').open||$('evidence').open){
+            display('current','AI review ready','');
+            action.textContent='View tasks';
+            action.onclick=()=>completed(job.result);
+          }else completed(job.result);
+        }else if(job.status==='failed'&&info.state!=='invalid'){
+          display('failed','Review failed',job.message);
+        }else{
+          display(info.state,...labels[info.state]);
+        }
+      }catch{
+        if(signal.aborted)return;
+        display('failed','Status unavailable','Check again before starting another review.');
+        action.textContent='Check status';
+        action.onclick=()=>check();
+      }
+    }
+    $('review-cancel').onclick=$('review-close').onclick=()=>dialog.close();
+    $('review-start').onclick=()=>{
+      if(!dialog.open||signal.aborted)return;
+      dialog.close();
+      watching=true;
+      display('running','Starting AI review…','');
+      check(true);
+    };
+    check();
   }
   function status(message,retry) {
     const n=$('status');n.replaceChildren(document.createTextNode(message));
@@ -590,6 +679,7 @@ window.ContextsLibrary = (() => {
       setupEvents();
       if(sel.edition==='snapshot'&&data.semanticAvailable)$('review-available').append(latestReviewLink());
       hooks.draw(C.model);
+      setupReview(C.model);
       routeView();
     }catch(e){if(n!==C.request||e.name==='AbortError')return;C.pendingKey='';C.loadedKey='';C.model=null;status('Could not load the selected session.',()=>route(true));}
   }
@@ -634,7 +724,7 @@ window.ContextsLibrary = (() => {
     document.addEventListener('click',dismissSources);
     document.addEventListener('focusin',dismissSources);
     window.addEventListener('keydown',e=>{
-      if($('evidence').open||$('event-records').open)return;
+      if($('evidence').open||$('event-records').open||$('review-confirm').open)return;
       if(e.key==='Escape'){
         const menu=document.querySelector('.data-sources[open]');
         if(menu){

@@ -64,6 +64,7 @@ function refs(parent, references, compactSession) {
 
 const paths={
   check:'m5 12 4 4L19 6',
+  flag:'M5 21V4c5-4 9 4 15 0v10c-6 4-10-4-15 0',
   user:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M5 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1',
   main:'M10 4c0 6-2 8-8 9 6 1 8 3 8 9 1-6 3-8 9-9-6-1-8-3-9-9Zm8-2v6m-3-3h6',
   child:'M8 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm13 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm0 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM5.5 7.5V16a3 3 0 0 0 3 3H16M5.5 8a3 3 0 0 0 3 3H16',
@@ -433,7 +434,7 @@ function messageRow(e,phase,parts){
     else if(e.taskName)header.append(node('span','task-name',humanName(e.taskName)));
   }else if(role==='other'&&a.id!==state.root)header.append(agentButton(a,phase,e));
   const label=assigned?(/followup_task$/.test(e.preview||'')?'Follow-up':'Assigned'):
-      child&&e.kind==='user'?'Task':e.phase==='final_answer'?'Response':
+      child&&e.kind==='user'?'Task':role==='user'&&e.followUp?e.followUp:e.phase==='final_answer'?'Response':
       e.phase==='commentary'?'Update':e.type==='assistant.delta'?'Streaming':'';
   const meta=node('span','message-meta');
   if(label)meta.append(node('span','message-tag',label));
@@ -520,9 +521,22 @@ function taskSections(review){
   const sections=review.tasks.map((task,index)=>{
     const first=main.get(task.requests[0]);
     const p={...task,index,events:[],ms:first.ms,start:first.at,hash:'#task/'+first.seq};
+    p.followUps=task.requests.slice(1).map(seq=>main.get(seq));
+    for(const input of p.followUps)input.followUp='Follow-up';
     for(const seq of task.requests)owners.set(seq,p);
     return p;
   });
+  // A task may span turns. Only label an input mid-turn when the main journal
+  // records an earlier request for the same task within an explicit turn.
+  let turn;
+  for(const event of state.byID.get(state.root).events){
+    if(event.type==='turn.started')turn=new Set();
+    if(event.type==='turn.completed')turn=null;
+    if(!turn||event.kind!=='user'||!owners.has(event.seq))continue;
+    const task=owners.get(event.seq);
+    if(turn.has(task))main.get(event.seq).followUp='Mid-turn';
+    turn.add(task);
+  }
   const fresh={index:sections.length,title:'New activity',hash:'#unreviewed',events:[],fresh:true};
   for(const row of state.rows){
     const p=owners.get(row.taskRequest)||fresh;
@@ -536,6 +550,11 @@ function taskSections(review){
   // Pair assignments with replies within the task, even across stage boundaries.
   for(const p of sections){
     workLog.link(p.events);
+    if(p.followUps?.length){
+      p.midTurnCount=p.followUps.filter(e=>e.followUp==='Mid-turn').length;
+      p.inputLabel=counted(p.followUps.length,'follow-up')+' after the opening request'+
+        (p.midTurnCount?' · '+p.midTurnCount+' mid-turn':'');
+    }
     if(!p.stages?.length)continue;
     const stages=new Map(p.stages.map((stage,index)=>[stage.start,{
       ...stage,index,participants:new Set(),hash:'#stage/'+p.requests[0]+'/'+stage.start
@@ -579,13 +598,54 @@ function inputText(e){
   }
   return text;
 }
+function followUpList(p,head,section){
+  const list=node('div','follow-up-list');
+  list.id='follow-ups-'+p.index;
+  const toggle=button('follow-up-toggle',counted(p.followUps.length,'follow-up'),()=>{
+    p.showFollowUps=!p.showFollowUps;
+    reveal();
+  });
+  toggle.prepend(icon(p.midTurnCount?'flag':'user'));
+  toggle.append(icon('chevron'));
+  toggle.setAttribute('aria-controls',list.id);
+  toggle.title=p.inputLabel;
+  head.append(toggle);
+  section.append(list);
+  function reveal(){
+    list.hidden=!p.showFollowUps;
+    toggle.setAttribute('aria-expanded',String(!list.hidden));
+    if(list.hidden||list.childElementCount)return;
+    for(const input of p.followUps){
+      const link=node('a','follow-up-link');
+      link.href='#request/'+input.seq;
+      const meta=node('span','follow-up-meta');
+      const stamp=timeNode(input);
+      if(byDate.format(p.ms)!==byDate.format(input.ms))stamp.textContent=timeText(input.ms,true);
+      meta.append(stamp);
+      const stage=p.stageByStart?.get(input.stageStart);
+      if(stage)meta.append(node('span','','Stage '+ordinal(stage.index)));
+      if(input.followUp==='Mid-turn')meta.append(node('strong','','Mid-turn'));
+      link.append(meta,node('span','follow-up-text',inputText(input)||'User input #'+input.seq),icon('jump'));
+      link.onclick=event=>{
+        if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+        event.preventDefault();
+        if(location.hash!==link.hash)history.pushState(null,'',link.hash);
+        locateMessage(input);
+      };
+      list.append(link);
+    }
+  }
+  reveal();
+}
 function renderTask(p,section,rows,filtered){
   section.classList.add(p.fresh?'new-activity':'task-section');
   const head=node('header','phase-heading');
   if(!p.fresh)head.append(node('span','index',ordinal(p.index)));
   head.append(node('h3','',p.title));
   const time=node('time','phase-range',timeText(p.ms));time.dateTime=p.start;
-  head.append(time);section.append(head);
+  section.append(head);
+  if(p.followUps?.length)followUpList(p,head,section);
+  head.append(time);
   if(!p.fresh){
     const summary=node('div','task-summary');
     claim(summary,p.summary,state.root);
@@ -659,6 +719,7 @@ function setupOutline(data){
   state.timeline=state.phases;
   if(tasks)state.phases=taskSections(review);
   document.querySelector('.filter-line h2').textContent=tasks?'Tasks':'Timeline';
+  document.querySelector('.outline-heading h2').textContent=tasks?'Tasks':'Timeline';
   el('task-coverage').hidden=!tasks;
   el('page').classList.toggle('tasks-mode',tasks);
   document.querySelector('#mobile-jump span').textContent=tasks?'Task':'Phase';
@@ -704,12 +765,21 @@ function outline(){
     const stages=p.stageByStart?counted(p.stageByStart.size,'stage'):'';
     line.append(time);
     if(stages)line.append(node('span','outline-stage-count',stages));
+    const followUps=p.followUps?.length?counted(p.followUps.length,'follow-up'):'';
+    if(followUps){
+      const flag=node('span','outline-input','+'+p.followUps.length);
+      flag.prepend(icon(p.midTurnCount?'flag':'user'));
+      flag.title=p.inputLabel;
+      flag.setAttribute('role','img');
+      flag.setAttribute('aria-label',p.inputLabel);
+      line.append(flag);
+    }
     line.append(node('span','phase-duration',state.tasks?clock.format(p.ms):duration(p.end-p.ms)));
     a.append(line,node('span','phase-name',p.title));
     if(!p.index||byDate.format(p.ms)!==byDate.format(state.phases[p.index-1].ms))
       column.append(node('div','date-divider',date.format(p.ms)));
     column.append(a);p.anchor=a;
-    const label=p.fresh?p.title:[ordinal(p.index),stages,p.title].filter(Boolean).join(' · ');
+    const label=p.fresh?p.title:[ordinal(p.index),stages,followUps,p.title].filter(Boolean).join(' · ');
     jump.add(new Option(label,p.index));
   }
 }

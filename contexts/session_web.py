@@ -92,7 +92,7 @@ def read_assets():
     return {url: (mime, (root / name).read_bytes()) for url, (name, mime) in _ASSETS.items()}
 
 
-def http_handler(assets, route):
+def http_handler(assets, route, start_review=None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, content_type, data):
             self.send_response(status)
@@ -108,9 +108,32 @@ def http_handler(assets, route):
                 # A navigation may cancel a pending session or event response.
                 pass
 
-        def do_GET(self):
+        def _host(self):
             port = self.server.server_port
-            if self.headers.get("Host", "") not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) == 1 and hosts[0] in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                return hosts[0]
+
+        def do_POST(self):
+            # Only the library Viewer can opt into the explicit, metered action.
+            # Neither form posts nor cross-origin scripts may trigger Codex.
+            if start_review is None or self.path.partition("?")[0] != "/api/review":
+                return self._send(405, "text/plain", b"Method not allowed")
+            host = self._host()
+            if (not host or self.headers.get_all("Origin") != ["http://" + host]
+                    or self.headers.get_all("X-Contexts-Review") != ["confirm"]
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                return self._send(403, "text/plain", b"Same-origin confirmation required")
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, "text/plain", b"Unexpected request body")
+            try:
+                data = start_review(self.path.partition("?")[2], self.server.server_port)
+            except RequestError as exc:
+                return self._send(exc.status, "text/plain; charset=utf-8", str(exc).encode())
+            self._send(202, "application/json; charset=utf-8", data)
+
+        def do_GET(self):
+            if not self._host():
                 return self._send(403, "text/plain", b"Loopback host required")
             try:
                 url = urlsplit(self.path)

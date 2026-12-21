@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+from contexts import stage_review, task_review
 from contexts.task_review import bind_task_events, evidence_packets, resolve_review
 
 
@@ -119,16 +120,27 @@ class TaskReviewTests(unittest.TestCase):
         self.assertEqual(groups, [dict(id=1, text="Test", replies=[], runs=[])])
         self.assertEqual(runs, {})
 
+    def test_task_and_stage_generation_ask_for_evidence_backed_results(self):
+        for module in (task_review, stage_review):
+            with self.subTest(module=module.__name__), patch.object(module, "run_codex") as ask:
+                module.ask_codex([], "codex", "Simplified Chinese")
+                prompt = ask.call_args.args[0]
+                self.assertIn("Simplified Chinese", prompt)
+                self.assertIn(task_review.RESULT_GUIDANCE, prompt)
+                self.assertIn("summary.evidence", prompt)
+
     def test_budget_fallback_preserves_worker_turns_and_sources(self):
         worker = self.model["agents"][1]["events"]
-        report = "Verified the expected output. " * 15
+        report = "Verified the expected output. " * 26 + "Passed 58 of 60 checks."
         worker[1]["message"] = worker[2]["message"] = report
         full, runs = evidence_packets(self.model)
         size = len(json.dumps(full, ensure_ascii=False, separators=(",", ":")))
         with patch("contexts.task_review._EVIDENCE_LIMIT", size - 1):
             compact, sources = evidence_packets(self.model)
         self.assertEqual(sources, runs)
-        self.assertLess(len(compact[0]["runs"][0]["records"][0]["text"]), len(report.strip()))
+        excerpt = compact[0]["runs"][0]["records"][0]["text"]
+        self.assertLessEqual(len(excerpt), 290)
+        self.assertIn("Passed 58 of 60 checks.", excerpt)
         self.assertEqual(compact[0]["replies"], full[0]["replies"])
         self.assertEqual(compact[1:], full[1:])
         self.assertEqual(worker[1]["message"], report)

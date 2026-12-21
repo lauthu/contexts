@@ -52,6 +52,13 @@
   <div id="page" hidden>
     <nav id="outline" aria-label="Session outline">
       <div class="outline-heading"><h2>Session outline</h2><span id="phase-count"></span></div>
+      <div id="review-panel" hidden>
+        <div id="review-status" role="status" aria-atomic="true">
+          <strong id="review-label"></strong>
+          <span id="review-detail"></span>
+        </div>
+        <button type="button" id="review-action" aria-haspopup="dialog" aria-controls="review-confirm"></button>
+      </div>
       <div id="phase-index"></div>
       <div class="outline-footer">
         <button id="first-event">Start</button>
@@ -94,6 +101,21 @@
     </div>
   </div>
 </main>
+<dialog id="review-confirm" aria-labelledby="review-question" aria-describedby="review-plan review-usage">
+  <div class="dialog-header">
+    <h2 id="review-question"></h2>
+    <button type="button" id="review-close" class="close" aria-label="Close review dialog">×</button>
+  </div>
+  <div class="dialog-content">
+    <p id="review-target"></p>
+    <p id="review-plan"></p>
+    <p id="review-usage">Your signed-in Codex CLI sends selected session and subagent excerpts to the model. This can use multiple calls and counts toward your model usage.</p>
+    <div class="review-buttons">
+      <button type="button" class="quiet-btn" id="review-cancel" autofocus>Cancel</button>
+      <button type="button" id="review-start"></button>
+    </div>
+  </div>
+</dialog>
 <dialog id="event-records" aria-labelledby="events-title">
   <div class="dialog-header"><h2 id="events-title">Event log</h2><button type="button" class="quiet-btn copy-link" hidden>Copy link</button><button type="button" id="close-records" class="close" aria-label="Close event log">×</button></div>
   <div class="records-filters">

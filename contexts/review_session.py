@@ -41,6 +41,24 @@ def _stage_counts(review):
     return {n: len(t["stages"]) for n, t in enumerate(review["tasks"], 1) if t.get("stages")}
 
 
+def review_action(root, sid, review, *, saved=None):
+    """Describe the next normal workflow run without invoking Codex."""
+    language = for_archive(root).review_language
+    if not review:
+        if saved is None:
+            saved = bool(task_store.review_stamp(root, sid))
+        state = "invalid" if saved else "unreviewed"
+    else:
+        receipt = _receipt(root, sid)
+        if review.get("language", receipt.get("language", language)) != language:
+            state = "language_changed"
+        elif receipt.get("digest") != review_digest(review):
+            state = "incomplete"
+        else:
+            state = "outdated" if review["newEventCount"] else "current"
+    return dict(state=state, language=language)
+
+
 def _record(root, sid, checked, language):
     with semantic_store._directory(root) as folder:
         fcntl.flock(folder, fcntl.LOCK_EX)
@@ -87,12 +105,12 @@ def review_session(root, selector, *, codex="codex", port=8765, open_browser=Tru
             raise ValueError("No valid saved task review. Run without --open-only to generate one.")
         mode = "open-only"
     else:
-        language = for_archive(root).review_language
-        receipt = _receipt(root, sid)
+        action = review_action(root, sid, review, saved=bool(stamps[0]) and not refresh)
+        language = action["language"]
         mode = "reused"
-        if not review and stamps[0] and not refresh:
+        if action["state"] == "invalid":
             raise ValueError("Saved review no longer matches the archived history. Use --refresh for a full review.")
-        if not review or review.get("language", receipt.get("language", language)) != language:
+        if action["state"] in ("unreviewed", "language_changed"):
             # Review a single captured prefix even when live events keep arriving.
             if progress:
                 progress("Generating the session, task and subagent summaries with Codex.")
@@ -104,7 +122,7 @@ def review_session(root, selector, *, codex="codex", port=8765, open_browser=Tru
         # A prior interruption may have left a task review without a completed
         # stage pass. Finish that baseline before marking any new work reviewed.
         appended = mode == "reused" and review["newEventCount"] > 0
-        if mode == "generated" or receipt.get("digest") != review_digest(review):
+        if mode == "generated" or action["state"] == "incomplete":
             if progress:
                 progress(f"Verified {len(review['tasks'])} tasks. Checking which need stages.")
             model, index, review, stamps = _complete(root, sid, review, codex, language, progress)

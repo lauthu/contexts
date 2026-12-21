@@ -84,6 +84,10 @@ test('tasks group requests across turns and link to the right worker and origina
   assert.match(await page.innerText('#task-coverage'),/3 new events/);
   assert.deepEqual(await sections.locator('h3').allTextContents(),taskReview.tasks.map(task=>task.title));
   assert.deepEqual(await anchors.evaluateAll(rows=>rows.map(a=>a.hash)),['#task/1','#task/4']);
+  assert.deepEqual(await anchors.locator('.outline-input').allTextContents(),['+1']);
+  assert.equal(await anchors.locator('.outline-input .flag').count(),0);
+  assert.equal(await sections.nth(1).locator('.follow-up-toggle').count(),0);
+  assert.equal(await page.locator('.new-activity .follow-up-toggle').count(),0);
   assert.equal(await page.locator('#show-tasks,#show-timeline').count(),0);
   assert.equal(await page.getByText('View in timeline',{exact:true}).count(),0);
   async function expand(panel){
@@ -198,6 +202,14 @@ test('stages split one task inline and preserve cross-stage worker links and evi
   assert.deepEqual(await parts.locator('.task-counts').allTextContents(),['2 events','8 events · 1 subagent']);
   assert.equal(await task.locator('.task-workers').count(),1);
   assert.equal(await task.locator('.entries').count(),0);
+  const followUps=task.locator('.follow-up-toggle');
+  await followUps.click();
+  const followUp=task.locator('.follow-up-link');
+  assert.equal(await followUp.getAttribute('href'),'#request/7');
+  assert.match(await followUp.innerText(),/Stage 02/);
+  assert.match(await followUp.innerText(),/Retry the build/);
+  assert.equal(await task.locator('.entries').count(),0);
+  await followUps.click();
   const first=parts.first(),second=parts.nth(1);
   await first.locator('.stage-toggle').click();
   await page.waitForURL(u=>u.hash==='#stage/1/1');
@@ -225,7 +237,7 @@ test('stages split one task inline and preserve cross-stage worker links and evi
   await page.goto('http://localhost/#request/7');
   await second.locator('.message.user[data-seq="7"]:focus').waitFor();
   assert.deepEqual(await page.locator('#jump option').allTextContents(),
-    ['01 · 2 stages · Verify the build','02 · Update documentation','New activity']);
+    ['01 · 2 stages · 1 follow-up · Verify the build','02 · Update documentation','New activity']);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
   await page.click('#role-filters [data-role="main"]');
   assert.equal(await parts.count(),1);
@@ -236,5 +248,153 @@ test('stages split one task inline and preserve cross-stage worker links and evi
   await page.goto('http://localhost/#stage/1/1');
   await first.locator('.message.user').waitFor();
   assert.equal(await parts.count(),2);
+  assert.deepEqual(errors,[]);
+});
+
+test('follow-ups use reviewed main requests and distinguish mid-turn inputs from later turns',async t=>{
+  const session=structuredClone({...model,taskReview});
+  const main=session.agents[0];
+  main.events=[turn(1,0,2,'turn.started'),request(2,1,'Initial request'),
+    reply(3,2,'Progress',2),request(4,3,'Change priority'),turn(5,4,4,'turn.completed'),
+    turn(6,5,7,'turn.started'),request(7,6,'Check results'),reply(8,7,'Done',7),
+    {...request(9,9,'New activity'),taskRequest:undefined}];
+  session.taskReview.tasks=[{...taskReview.tasks[0],requests:[2,4,7]}];
+  const {page,errors}=await viewer(t,session);
+  await page.goto('http://localhost/');
+  const task=page.locator('.task-section'),toggle=task.locator('.follow-up-toggle');
+  await toggle.waitFor();
+  assert.equal(await toggle.innerText(),'2 follow-ups');
+  assert.equal(await page.locator('.outline-input').innerText(),'+2');
+  assert.equal(await page.locator('.outline-input .flag').count(),1);
+  assert.match(await page.locator('.outline-input').getAttribute('aria-label'),/2 follow-ups.*1 mid-turn/);
+  await toggle.click();
+  const links=task.locator('.follow-up-link');
+  assert.deepEqual(await links.evaluateAll(list=>list.map(a=>a.hash)),['#request/4','#request/7']);
+  assert.match(await links.first().innerText(),/Mid-turn/);
+  assert.doesNotMatch(await links.last().innerText(),/Mid-turn/);
+  await links.first().click();
+  await page.waitForURL(u=>u.hash==='#request/4');
+  await task.locator('.message.user[data-seq="4"]:focus').waitFor();
+  assert.deepEqual(await task.locator('.message.user .message-tag').allTextContents(),['Mid-turn','Follow-up']);
+  await page.click('#role-filters [data-role="main"]');
+  await links.last().click();
+  await task.locator('.message.user[data-seq="7"]:focus').waitFor();
+  assert.equal(await page.locator('#role-filters [data-role="all"]').getAttribute('aria-pressed'),'true');
+  assert.deepEqual(errors,[]);
+});
+
+// Exercise only the browser side of generation. No request leaves the mock archive.
+async function reviewViewer(t,reviewed=false){
+  const session={...model,selection,reviewAction:{state:reviewed?'outdated':'unreviewed',language:'Simplified Chinese'}};
+  if(reviewed)session.taskReview=taskReview;
+  const {page,errors}=await viewer(t,session);
+  const posts=[];
+  const job={status:'idle',message:''};
+  await page.route(/\/api\/review(?:\/status)?(?:\?|$)/,route=>{
+    const request=route.request(),url=new URL(request.url());
+    if(request.method()==='POST'){
+      posts.push(request);
+      Object.assign(job,{status:'running',message:'Checking which tasks need stages.'});
+    }else if(url.pathname!=='/api/review/status')return route.abort();
+    return route.fulfill({json:job});
+  });
+  await page.goto('http://localhost/');
+  const action=page.locator('#review-action'),dialog=page.locator('#review-confirm');
+  await action.waitFor();
+  return {page,errors,posts,session,job,action,dialog};
+}
+
+test('only confirming starts a review and the finished review replaces the raw timeline',async t=>{
+  const {page,errors,posts,session,job,action,dialog}=await reviewViewer(t);
+  assert.equal(await page.innerText('.filter-line h2'),'Timeline');
+  assert.match(await page.innerText('#review-status'),/No AI review yet/);
+  assert.match(await action.innerText(),/Generate AI review/);
+  await action.click();
+  await dialog.waitFor();
+  assert.match(await dialog.innerText(),/model usage|tokens|quota/i);
+  assert.match(await dialog.innerText(),/Simplified Chinese/);
+  await dialog.getByRole('button',{name:'Cancel'}).click();
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(posts.length,0);
+
+  await action.click();
+  await page.click('#review-start');
+  await dialog.waitFor({state:'hidden'});
+  const running=page.locator('#review-status').filter({hasText:/Checking which tasks need stages/});
+  await running.waitFor();
+  assert.ok(!await action.isVisible()||await action.isDisabled());
+  await page.reload();
+  await running.waitFor();
+  assert.ok(!await action.isVisible()||await action.isDisabled());
+  assert.equal(posts.length,1);
+  const target=new URL(posts[0].url());
+  assert.equal(target.pathname,'/api/review');
+  assert.deepEqual(Object.fromEntries(target.searchParams),selection);
+  assert.equal(posts[0].headers()['x-contexts-review'],'confirm');
+  assert.equal(posts[0].postData(),null);
+
+  // Simulate events appended while the model was running.
+  session.viewVersion='after-review';
+  session.taskReview=taskReview;
+  session.reviewAction.state='outdated';
+  Object.assign(job,{status:'succeeded',message:'Review complete.'});
+  await page.waitForSelector('#phase-index a[href="#task/1"]');
+  assert.equal(await page.innerText('.filter-line h2'),'Tasks');
+  assert.equal(await page.innerText('#title'),taskReview.title);
+  assert.match(await page.innerText('#task-coverage'),/3 new events/);
+  await action.waitFor();
+  assert.match(await page.innerText('#review-status'),/3 new events/);
+  assert.match(await action.innerText(),/Update review/);
+  assert.equal(posts.length,1);
+  assert.deepEqual(errors,[]);
+});
+
+test('an unsuccessful update keeps the previous tasks and never retries automatically',async t=>{
+  const {page,errors,job,posts,action,dialog}=await reviewViewer(t,true);
+  await page.setViewportSize({width:320,height:760});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
+  await action.click();
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth),true);
+  await page.click('#review-start');
+  await page.locator('#review-status').filter({hasText:/Checking which tasks need stages/}).waitFor();
+  Object.assign(job,{status:'failed',message:'Could not verify the updated task summaries.'});
+  await page.locator('#review-status').filter({hasText:/Could not verify/}).waitFor();
+  assert.ok(await action.isEnabled());
+  assert.equal(await page.locator('.task-section:not(.new-activity)').count(),2);
+  await action.click();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  await page.getByText('Data sources',{exact:true}).click();
+  await page.getByRole('button',{name:'Plugin hooks'}).click();
+  await page.waitForSelector('#timeline .flow-phase');
+  assert.equal(await action.isVisible(),false);
+  assert.equal(await page.locator('#review-status').isVisible(),false);
+  assert.equal(posts.length,1);
+  assert.deepEqual(errors,[]);
+});
+
+test('a completed review stays on the selected source and a no-op update reports reuse',async t=>{
+  const {page,errors,job,posts,session,action}=await reviewViewer(t,true);
+  session.taskReview={...taskReview,newEventCount:0};
+  session.reviewAction.state='current';
+  await action.click();
+  await page.click('#review-start');
+  await page.locator('#review-panel[data-state="running"]').waitFor();
+  await page.getByText('Data sources',{exact:true}).click();
+  await page.getByRole('button',{name:'Plugin hooks'}).click();
+  await page.waitForSelector('#timeline .flow-phase');
+  Object.assign(job,{status:'succeeded',result:{mode:'incremental',increment:{added_events:3}}});
+  await page.getByText('Data sources',{exact:true}).click();
+  await page.getByRole('button',{name:'Native log'}).click();
+  await page.locator('#review-panel[data-state="current"]').waitFor();
+  assert.match(await page.innerText('#review-status'),/16 events covered/);
+  assert.equal(posts.length,1);
+  await action.click();
+  await page.click('#review-start');
+  await page.locator('#review-status').filter({hasText:/Checking which tasks need stages/}).waitFor();
+  Object.assign(job,{status:'succeeded',result:{mode:'reused'}});
+  await page.locator('#notice').filter({hasText:/No model calls/}).waitFor();
+  assert.equal(posts.length,2);
   assert.deepEqual(errors,[]);
 });

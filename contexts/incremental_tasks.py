@@ -29,9 +29,10 @@ verification, open work and requests. Do not infer success from a new instructio
 
 Return a concise session title and a revised 3-4 sentence overview of the WHOLE session.
 Preserve the prior narrative. Do not focus exclusively on the new changes.
-Return exactly one task entry per supplied task key. Give a specific short title and summarize
-the combined objective, decisions and outcome in 2-3 sentences. Use no numbers as title prefixes.
-In each summary.evidence cite 1-5 new message IDs from THAT task, favoring outcomes.
+Return exactly one task entry per supplied task key. Give a specific short title without numbering.
+{tasks}
+In each summary.evidence cite 1-5 new message IDs from THAT task supporting the update,
+including the sources of any new figures. Preserve valid earlier figures with their context.
 In overview.evidence cite 1-5 new message IDs supporting the update. Use ONLY the numeric
 id fields of the supplied messages. Earlier citations are retained locally.
 In contributions, return exactly one entry per supplied worker number across all tasks.
@@ -197,6 +198,7 @@ def revise(model, previous, codex, language):
     result = dict(title=previous["title"], overview=previous["overview"], tasks=list(tasks.values()))
     if changes:
         packet = dict(title=result["title"], overview=result["overview"]["text"], changes=list(changes.values()))
-        raw = _ask(_UPDATE.format(language=language), packet, _CHANGES, codex)
+        prompt = _UPDATE.format(language=language, tasks=task_review.TASK_GUIDANCE)
+        raw = _ask(prompt, packet, _CHANGES, codex)
         _apply(raw, result, tasks, changes, addresses, workers)
     return result, set(changes)

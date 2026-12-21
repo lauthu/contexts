@@ -13,6 +13,7 @@ from contexts.archive_text import ArchiveText
 from contexts.cli import main
 from contexts.review_session import review_session
 from contexts.review_target import resolve_session
+from contexts.task_review import RESULT_GUIDANCE
 
 
 SID = "00112233-0000-0000-0000-000000000001"
@@ -222,6 +223,38 @@ class ReviewSessionTests(unittest.TestCase):
             self.assertIn("Success", packet)
             self.assertNotIn("Question", packet)
             self.assertNotIn(WORKER, packet)
+
+    def test_long_final_reports_keep_results_and_limits_across_full_and_incremental_reviews(self):
+        def report(sid, seq, second, result):
+            text = ("Compare builds. " + "Intermediate step. " * 210 +
+                    "api_key=PRIVATE_VALUE " + result + "<oai-mem-citation>PRIVATE_NOTE")
+            self.append(sid, seq, second=second, kind="item.completed",
+                        payload=dict(item=dict(type="agentMessage", phase="final_answer", text=text)))
+
+        report(SID, 4, 4, "Baseline 12 ms, revised 9 ms.")
+        report(WORKER, 2, 1, "Verified 27 of 30 tests.")
+        before = self.journal.read_bytes()
+        review_session(self.root, SID)
+        groups = self.ask.call_args.args[0]
+        reply = groups[-1]["replies"][0]
+        self.assertEqual(reply["id"], 4)
+        self.assertLessEqual(len(reply["text"]), 1000)
+        self.assertIn("Baseline 12 ms, revised 9 ms.", reply["text"])
+        self.assertTrue(reply["text"].startswith("Compare builds."))
+        for packet in (groups, self.stages.call_args.args[0]):
+            self.assertIn("Verified 27 of 30 tests.", json.dumps(packet))
+            self.assertNotIn("PRIVATE", json.dumps(packet))
+        self.assertEqual(self.journal.read_bytes(), before)
+
+        report(WORKER, 3, 1, "Retested 29 of 30. One failure remains.")
+        self.delta_stage.side_effect = self.one_stage
+        self.assertEqual(review_session(self.root, SID)["mode"], "incremental")
+        for call in (self.delta.call_args, self.delta_stage.call_args):
+            self.assertIn(RESULT_GUIDANCE, call.args[0])
+            sent = json.dumps(call.args[1])
+            self.assertIn("Retested 29 of 30. One failure remains.", sent)
+            self.assertNotIn("27 of 30", sent)
+            self.assertNotIn("PRIVATE", sent)
 
     def test_bookkeeping_only_extends_coverage_and_rebinds_stages_without_inference(self):
         review_session(self.root, SID)

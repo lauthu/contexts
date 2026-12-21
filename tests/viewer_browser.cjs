@@ -76,6 +76,12 @@ async function openViewer(t){
 test('Codex defaults to native and keeps alternate recordings under Data sources',async t=>{
   const {page,url}=await openViewer(t);
   const link=id=>url+'?context=codex-'+id+'&session='+id;
+  const starts=[];
+  await page.route(/\/api\/review(?:\?|$)/,route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    starts.push(route.request().url());
+    return route.abort();
+  });
   const toggle=page.getByText('Data sources',{exact:true});
   const hook=page.getByRole('button',{name:'Plugin hooks',exact:true});
   const native=page.getByRole('button',{name:'Native log',exact:true});
@@ -83,6 +89,11 @@ test('Codex defaults to native and keeps alternate recordings under Data sources
   await page.goto(link(dual));
   await text.waitFor();
   assert.equal(await text.innerText(),'Native request');
+  const review=page.locator('#review-action');
+  await review.click();
+  await page.waitForSelector('#review-confirm[open]');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#review-confirm',{state:'hidden'});
   assert.equal(await page.locator('#source-choice').count(),0);
   assert.ok(!await hook.isVisible());
   await toggle.focus();
@@ -98,6 +109,7 @@ test('Codex defaults to native and keeps alternate recordings under Data sources
   await hook.click();
   await page.waitForSelector('.recording-source');
   assert.equal(await text.innerText(),'Callback request');
+  assert.equal(await review.isVisible(),false);
   const saved=page.url();
   assert.equal(new URL(saved).searchParams.get('source'),'hook');
   await page.goBack();
@@ -124,6 +136,8 @@ test('Codex defaults to native and keeps alternate recordings under Data sources
   await page.goto(link(hookOnly));
   await text.waitFor();
   assert.equal(await text.innerText(),'Only callbacks');
+  assert.equal(await review.isVisible(),false);
+  assert.deepEqual(starts,[]);
 });
 
 test('chronological session, role filters, directory and original event history', {timeout:45000}, async t=>{
@@ -156,6 +170,7 @@ test('chronological session, role filters, directory and original event history'
   await page.goto(url);
   await page.waitForSelector('#timeline .entry');
   assert.equal(await page.getAttribute('html','lang'),'en');
+  assert.equal(await page.isVisible('#review-action'),false);
   assert.equal(await page.isVisible('#explorer'),false);
   await checkIds(root);
   assert.equal(await page.locator('#phase-index .phase-anchor').count(),2);

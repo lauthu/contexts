@@ -1,4 +1,4 @@
-"""Read-only, loopback browser for a library of context/session archives."""
+"""Loopback archive browser with opt-in AI reviews for native Codex sessions."""
 
 from bisect import bisect_left
 from collections import OrderedDict, defaultdict, deque
@@ -15,18 +15,37 @@ from urllib.parse import parse_qs, unquote
 from uuid import uuid4
 
 from . import task_store
+from .archive_metadata import _UUID
 from .review_viewer import archive_digest, review_digest
 from .stage_store import bind_stages
 from .task_review import bind_task_events
-from .semantic_store import load_review, review_available, review_stamp
+from .semantic_store import _selection, load_review, review_available, review_stamp
 from .subagent_store import load_reviews as load_worker_reviews, review_stamp as worker_review_stamp
 from .session_tree import _KINDS, _date, build_tree
 from .session_web import RequestError, _json, _story, evidence_data, http_handler, read_assets, run_server
 from .viewer_catalog import catalog
 from .viewer_detail import build_detail, describe_tree, open_detail_journal
+from .viewer_review import ReviewJobs
 
 
 _SELECTION = ('context', 'session', 'source', 'edition')
+
+
+def _query(query):
+    try:
+        pairs = parse_qs(query, keep_blank_values=True, max_num_fields=12, errors='strict')
+    except (ValueError, UnicodeError):
+        raise RequestError(400, 'Invalid query') from None
+    if any(len(values) != 1 for values in pairs.values()):
+        raise RequestError(400, 'Ambiguous query')
+    return {k: v[0] for k, v in pairs.items()}
+
+
+def _review_target(params):
+    sid = params.get('session', '')
+    if not _UUID.fullmatch(sid) or params != _selection(sid):
+        raise RequestError(400, 'Select a native Codex session and its latest recording.')
+    return sid
 
 
 class SessionView:
@@ -111,6 +130,7 @@ class LibraryViewer:
         self.library = None
         self.views = OrderedDict()
         self.recent = {}
+        self.jobs = ReviewJobs(self.root)
 
     def _library(self, refresh=False):
         if self.library is not None and not refresh and monotonic() - self.catalog_time < 15:
@@ -239,7 +259,7 @@ class LibraryViewer:
 
     def review_inputs(self, session_id, *, timeline=False):
         """Build a fresh native/latest projection without importing a previous review."""
-        params = dict(context='codex-' + session_id, session=session_id, source='native', edition='latest')
+        params = _selection(session_id)
         with self.library_lock:
             try:
                 context, session, _, _ = self._select(params)
@@ -291,19 +311,27 @@ class LibraryViewer:
                     bind_task_events(model, tasks)
                     bind_stages(self.root, model, index, tasks)
                     model['taskReview'] = tasks
+                if not context['parentContext'] and _UUID.fullmatch(model['root']):
+                    from .review_session import review_action
+                    model['reviewAction'] = review_action(self.root, model['root'], tasks)
         return SessionView(self.root, model, index, origins)
 
+    def start_review(self, query, port):
+        params = _query(query)
+        sid = _review_target(params)
+        with self.library_lock:
+            context, _, _, _ = self._select(params)
+            if context['parentContext']:
+                raise RequestError(400, 'Select the parent session to review this subagent.')
+        return _json(self.jobs.start(sid, port))
+
     def route(self, path, query):
+        if path == '/api/review/status':
+            return _json(self.jobs.status(_review_target(_query(query))))
         evidence = re.fullmatch(r'/api/evidence/([^/]{1,255})/([1-9][0-9]{0,9})', path)
         if not evidence and path not in ('/api/library', '/api/session', '/api/events', '/api/review'):
             return None
-        try:
-            pairs = parse_qs(query, keep_blank_values=True, max_num_fields=12, errors='strict')
-        except (ValueError, UnicodeError):
-            raise RequestError(400, 'Invalid query') from None
-        if any(len(values) != 1 for values in pairs.values()):
-            raise RequestError(400, 'Ambiguous query')
-        params = {k: v[0] for k, v in pairs.items()}
+        params = _query(query)
         refresh = params.get('refresh') == '1'
         try:
             if path == '/api/review':
@@ -337,4 +365,4 @@ def serve_library(records, home, featured=None, story_path=None, snapshot_path=N
     else:
         story, snapshot = load(story_path), load(snapshot_path)
     viewer = LibraryViewer(records, home, featured, story, snapshot)
-    return run_server(http_handler(read_assets(), viewer.route), port)
+    return run_server(http_handler(read_assets(), viewer.route, viewer.start_review), port)

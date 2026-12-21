@@ -51,26 +51,28 @@ class SessionWebTests(unittest.TestCase):
         worker.start()
         self.addCleanup(server.shutdown)
 
-        def get(path, headers=None):
+        def request(path, headers=None, method="GET"):
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             try:
-                conn.request("GET", path, headers=headers or {})
+                conn.request(method, path, headers=headers or {})
                 reply = conn.getresponse()
                 return reply.status, reply.read()
             finally:
                 conn.close()
 
-        status, data = get(f"/api/evidence/{SID}/7")
+        headers = {"Origin": f"http://127.0.0.1:{server.server_port}", "X-Contexts-Review": "confirm"}
+        self.assertEqual(request("/api/review", headers, "POST")[0], 405)
+        status, data = request(f"/api/evidence/{SID}/7")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["text"], "proof")
-        self.assertEqual(get(f"/api/evidence/{SID}/8")[0], 404)
-        self.assertEqual(get("/../records/")[0], 404)
-        self.assertEqual(get("/", {"Host": "unrelated.invalid"})[0], 403)
-        self.assertEqual(get("/api/session", {"Sec-Fetch-Site":"cross-site"})[0], 403)
-        self.assertEqual(json.loads(get("/api/session")[1])["root"], SID)
+        self.assertEqual(request(f"/api/evidence/{SID}/8")[0], 404)
+        self.assertEqual(request("/../records/")[0], 404)
+        self.assertEqual(request("/", {"Host": "unrelated.invalid"})[0], 403)
+        self.assertEqual(request("/api/session", {"Sec-Fetch-Site":"cross-site"})[0], 403)
+        self.assertEqual(json.loads(request("/api/session")[1])["root"], SID)
         self.file.seek(0)
         changed = self.file.read().replace(b"proof", b"other")
         self.file.seek(0)
         self.file.write(changed)
         self.file.flush()
-        self.assertEqual(get(f"/api/evidence/{SID}/7")[0], 409)
+        self.assertEqual(request(f"/api/evidence/{SID}/7")[0], 409)

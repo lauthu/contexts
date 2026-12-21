@@ -6,7 +6,7 @@ import re
 from . import task_store
 from .semantic_review import _array, _CLAIM, _NUMBER, _object, _STRING, run_codex
 from .stage_store import fingerprint, save_stages, task_rows
-from .task_review import _message, bind_task_events
+from .task_review import RESULT_GUIDANCE, _message, bind_task_events, include_report_endings
 
 
 _SCHEMA = _object(stages=_array(_object(firstRound=_NUMBER, title=_STRING, summary=_CLAIM)))
@@ -22,11 +22,10 @@ have a substantial result or decision. Keep setup, clarifications, verification,
 and retries together with the experiment they describe. Never isolate an omitted input.
 Use a short specific title without numbering or markup. In 2-3 sentences per stage, explain
 what changed, why, and what was observed or left open. For Chinese aim for 75-145 characters.
-Include the contribution of a worker where it informs the decision. Distinguish attempts,
-reported measurements, models and actual verification. For metrics specify scope and baseline.
+Include the contribution of a worker where it informs the decision.
+{results}
 Use only evidence from that stage. Cite 2-5 supplied message IDs in summary.evidence when
-available, including the relevant main report and worker evidence when discussing their work.
-Keep measurements of individual components, full workflows, and different baselines distinct.
+available, including the sources of any numbers and the relevant main and worker reports.
 Do not cite omitted inputs. Order citations chronologically within each stage.
 Never cite a round number. Do not emit local paths, worker IDs or message IDs in prose.
 Evidence follows:
@@ -94,7 +93,8 @@ def evidence_packets(rows, root):
 
 
 def ask_codex(packets, codex, language):
-    return run_codex(_PROMPT.format(language=language), packets, _SCHEMA, codex, timeout=900)
+    prompt = _PROMPT.format(language=language, results=RESULT_GUIDANCE)
+    return run_codex(prompt, packets, _SCHEMA, codex, timeout=900)
 
 
 def resolve_review(raw, anchors, addresses, *, minimum=2):
@@ -133,6 +133,7 @@ def session_inputs(root, home, session):
     if review is None:
         raise ValueError("Generate a current task review with --tasks first")
     bind_task_events(model, review)
+    include_report_endings(root, model, index)
     return model, index, review
 
 

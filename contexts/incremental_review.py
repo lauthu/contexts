@@ -56,6 +56,7 @@ def generate(root, model, index, previous, expected_stamps, codex, language, pro
     if progress:
         progress(f"Processing {previous['newEventCount']} new events since the last review.")
     before = _membership(model)
+    task_review.include_report_endings(root, model, index, previous["coverage"])
     proposed, changed = incremental_tasks.revise(model, previous, codex, language)
     # Leave language absent for legacy reviews so unaffected stage fingerprints remain valid.
     document, checked = incremental_store.prepare(model, index, proposed, previous.get("language"))
